@@ -22,7 +22,7 @@
   // 1. Settings you can change
   // =====================================================================
 
-  const APP_VERSION = '1.0 (Dec 2026)';
+  const APP_VERSION = '1.1 (Dec 2026)';
 
   // Only a Google Apps Script web app address is accepted from a setup link.
   const API_PATTERN = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
@@ -338,7 +338,7 @@
     $('nav').classList.remove('hidden');
     paintNav();
     const parts = [];
-    if (state.problem) parts.push(h('div', { class: 'card', style: '--c:#C62D4A' }, [h('b', { text: state.problem })]));
+    if (state.problem) parts.push(h('div', { class: 'card problem' }, [h('b', { text: state.problem })]));
     if (!state.data) {
       parts.push(h('div', { class: 'card empty', text: state.offline ? 'Can\'t reach the board yet. Check your signal, then tap refresh.' : 'Loading…' }));
     } else {
@@ -372,7 +372,7 @@
     $('navInner').replaceChildren.apply($('navInner'), TABS.map(t => h('button', {
       class: 'navbtn', style: colorVars(t.color), 'aria-current': state.tab === t.id ? 'page' : null,
       onclick: () => goTab(t.id)
-    }, [icon(t.icon), t.label, t.id === 'music' && pending ? h('span', { class: 'badge', text: String(pending), 'aria-label': pending + ' waiting' }) : null])));
+    }, [h('span', { class: 'ic' }, [icon(t.icon)]), t.label, t.id === 'music' && pending ? h('span', { class: 'badge', text: String(pending), 'aria-label': pending + ' waiting' }) : null])));
   }
 
   function goTab(id) {
@@ -419,39 +419,46 @@
     const parts = [
       installCard(),
       h('div', { class: 'entry' }, [textBox, h('div', { class: 'hint', id: 'hint' })]),
-      h('section', { class: 'card', style: '--c:#14B8A6' }, [
-        h('h2', {}, ['🛒 Shopping']),
+      h('div', { class: 'wide-grid' }, [
+      h('section', { class: 'card' }, [
+        h('h2', {}, ['Shopping']),
         h('div', { class: 'grid' }, cats.map(c => {
           const look = CATEGORY_LOOK[c.toLowerCase()] || CATEGORY_LOOK.other;
-          return h('button', { class: 'big', style: colorVars(look[0]), 'data-busy': '', disabled: state.busy,
-            onclick: () => addItems('Shopping', { category: c }, c) }, [h('span', { class: 'emoji', text: look[1] }), c]);
+          return choice(c, look[0], () => addItems('Shopping', { category: c }, c), true);
         }))
       ]),
       h('section', { class: 'card' }, [
-        h('h2', {}, ['📝 Lists']),
+        h('h2', {}, ['Lists']),
         h('div', { class: 'grid' }, [
-          h('button', { class: 'big', style: colorVars('#FF9F1C'), 'data-busy': '', disabled: state.busy, onclick: () => addItems('Todo', {}, 'the to-do list') },
-            [h('span', { class: 'emoji', text: '✅' }), 'To-do']),
-          h('button', { class: 'big', style: colorVars('#F5B700'), 'data-busy': '', disabled: state.busy, onclick: addNote },
-            [h('span', { class: 'emoji', text: '📌' }), 'Note'])
+          choice('To-do', '#E8890C', () => addItems('Todo', {}, 'the to-do list')),
+          choice('Note', NOTE_LOOK[state.noteColor] || NOTE_LOOK.yellow, addNote)
         ]),
         h('div', { class: 'dots', role: 'group', 'aria-label': 'Note color' }, Object.keys(NOTE_LOOK).map(c => h('button', {
-          class: 'colordot', style: 'background:' + NOTE_LOOK[c], 'aria-label': c + ' note', 'aria-pressed': String(state.noteColor === c),
+          class: 'colordot', style: '--c:' + NOTE_LOOK[c], 'aria-label': c + ' note', 'aria-pressed': String(state.noteColor === c),
           onclick: () => { state.noteColor = c; render(); }
         })))
       ]),
       h('section', { class: 'card' }, [
-        h('h2', {}, ['⭐ For the kids', whenSwitch('addWhen')]),
-        h('div', { class: 'grid' }, (d.kids || []).map(k => h('button', {
-          class: 'big solid', style: colorVars(kidColor(k)), 'data-busy': '', disabled: state.busy,
-          onclick: () => addItems('Daily', { kid: k.name, date: state.addWhen }, k.name + '\'s list for ' + state.addWhen)
-        }, [h('span', { class: 'emoji', text: '⭐' }), k.name]))),
+        h('h2', {}, ['For the kids', whenSwitch('addWhen')]),
+        h('div', { class: 'grid' }, (d.kids || []).map(k =>
+          choice(k.name, kidColor(k), () => addItems('Daily', { kid: k.name, date: state.addWhen }, k.name + '\'s list for ' + state.addWhen)))),
         h('p', { class: 'lead', text: who ? 'Shopping and to-dos say "added by ' + who + '".' : '' })
+      ])
       ])
     ];
     setTimeout(paintHint, 0);
     return parts;
   }
+
+  /** A plain button with a small color dot, used on the Add tab. */
+  function choice(label, color, onclick, cap) {
+    return h('button', { class: 'choice' + (cap ? ' cap' : ''), style: colorVars(color), 'data-busy': '', disabled: state.busy, onclick: onclick },
+      [h('span', { class: 'dot' }), label]);
+  }
+
+  // Wide enough for side-by-side cards: the Fold opened up, or a tablet.
+  const WIDE = window.matchMedia('(min-width: 720px)');
+  function isWide() { return WIDE.matches; }
 
   function grow(el) { el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight + 6, 260) + 'px'; }
 
@@ -504,7 +511,7 @@
     const standalone = window.matchMedia('(display-mode: standalone)').matches;
     if (standalone || readLocal(STORE.noInstall)) return null;
     return h('section', { class: 'card', style: '--c:#FF4F8B' }, [
-      h('h2', {}, [state.justSetUp ? '🎉 This phone is set up' : '📲 Install the app']),
+      h('h2', {}, [state.justSetUp ? 'This phone is set up' : 'Install the app']),
       h('p', { class: 'lead', text: state.installEvent
         ? 'Put Family Board on your home screen. It opens full screen, like any app.'
         : 'In Chrome, tap the ⋮ menu, then "Install app" (or "Add to Home screen").' }),
@@ -536,6 +543,14 @@
       'aria-pressed': String(state.listTab === x[0]), text: x[1] + (counts[x[0]] ? ' ' + counts[x[0]] : ''),
       onclick: () => { state.listTab = x[0]; render(); }
     })));
+    if (isWide()) {
+      const card = (title, n, body) => h('section', { class: 'card' }, [h('h2', {}, [title, h('span', { class: 'sub', text: n ? n + ' left' : '' })])].concat(body));
+      return [h('div', { class: 'wide-grid three' }, [
+        card('Shopping', counts.shopping, shoppingList()),
+        card('To-do', counts.todo, todoList()),
+        card('Notes', 0, notesList())
+      ])];
+    }
     const body = state.listTab === 'shopping' ? shoppingList() : state.listTab === 'todo' ? todoList() : notesList();
     return [h('div', { class: 'card' }, [tabs].concat(body))];
   }
@@ -550,7 +565,7 @@
     const out = [];
     names.forEach(c => {
       const look = CATEGORY_LOOK[c] || CATEGORY_LOOK.other;
-      out.push(h('div', { class: 'group cap' }, [look[1] + ' ' + c]));
+      out.push(h('div', { class: 'group cap', style: colorVars(look[0]) }, [h('span', { class: 'dot' }), c]));
       sortDoneLast(groups[c]).forEach(r => out.push(itemRow('Shopping', r, look[0])));
     });
     out.push(clearButton('Shopping', rows));
@@ -562,12 +577,12 @@
   function todoList() {
     const rows = state.data.todo || [];
     if (!rows.length) return [h('div', { class: 'empty', text: 'Nothing on the to-do list.' })];
-    return sortDoneLast(rows).map(r => itemRow('Todo', r, '#FF9F1C')).concat([clearButton('Todo', rows)]);
+    return sortDoneLast(rows).map(r => itemRow('Todo', r, '#E8890C')).concat([clearButton('Todo', rows)]);
   }
 
   function itemRow(tab, r, color) {
     return h('div', { class: 'row' + (r.done ? ' done' : ''), style: colorVars(color) }, [
-      h('button', { class: 'tick', 'aria-label': (r.done ? 'Uncheck ' : 'Check off ') + r.item, onclick: () => toggle(tab, r) }, [icon('check')]),
+      h('button', { class: 'tick', 'aria-label': (r.done ? 'Uncheck ' : 'Check off ') + r.item, onclick: () => toggle(tab, r) }, [h('span', { class: 'box' }, [icon('check')])]),
       h('div', { class: 'label' }, [h('span', { class: 'text', text: r.item }), r.added_by ? h('div', { class: 'meta', text: r.added_by }) : null]),
       h('button', { class: 'x', 'aria-label': 'Remove ' + r.item, onclick: () => removeItem(tab, r) }, [icon('x')])
     ]);
@@ -651,7 +666,7 @@
     else if (t.source === 'manual') tags.push(h('span', { class: 'tag', text: 'One-off' }));
     const isToday = t.date === state.data.today;
     return h('div', { class: 'row' + (t.done ? ' done' : ''), style: colorVars(c) }, [
-      isToday ? h('button', { class: 'tick', 'aria-label': (t.done ? 'Uncheck ' : 'Check off ') + t.task, onclick: () => toggle('Daily', t) }, [icon('check')]) : null,
+      isToday ? h('button', { class: 'tick', 'aria-label': (t.done ? 'Uncheck ' : 'Check off ') + t.task, onclick: () => toggle('Daily', t) }, [h('span', { class: 'box' }, [icon('check')])]) : null,
       h('span', { class: 'ico', text: t.icon || '⭐' }),
       h('div', { class: 'label' }, [h('span', { class: 'text', text: t.task }), h('div', { class: 'meta' }, tags)]),
       h('button', { class: 'x', 'aria-label': 'Remove ' + t.task, onclick: () => removeTask(kid, t) }, [icon('x')])
@@ -779,14 +794,14 @@
     const cards = (r.kids || []).map(k => {
       const c = colorOf(k.kid);
       const facts = [
-        fact('🔥', streaks[k.kid] ? [h('b', { text: plural(streaks[k.kid], 'day') }), ' in a row with everything checked off'] : ['No full days in a row yet']),
-        fact('🎵', k.music_days ? ['Music: all done on ', h('b', { text: k.music_done_days + ' of ' + plural(k.music_days, 'day') })] : ['No music practice in this stretch']),
-        fact('⏰', k.first_tap && k.first_tap.time ? ['First check-off: about ', h('b', { text: k.first_tap.time })] : ['No check-offs yet'])
+        kpi('Streak', streaks[k.kid] ? plural(streaks[k.kid], 'day') : 'None yet', 'Days in a row with everything checked off'),
+        kpi('Music', k.music_days ? k.music_done_days + ' of ' + plural(k.music_days, 'day') : 'None', 'Music days with all practice checked off'),
+        kpi('First check-off', k.first_tap && k.first_tap.time ? k.first_tap.time : '—', 'Average time of each day\'s first tap')
       ];
       return h('section', { class: 'card', style: colorVars(c) }, [
         h('div', { class: 'kidhead' }, [h('span', { class: 'dot' }), k.kid]),
         h('div', { class: 'hero' }, [k.percent === null ? '—' : k.percent + '%', h('small', { text: k.total ? k.done + ' of ' + plural(k.total, 'task') : 'no tasks yet' })]),
-        h('div', { class: 'facts' }, facts)
+        h('div', { class: 'kpis' }, facts)
       ]);
     });
 
@@ -799,7 +814,7 @@
     ];
   }
 
-  function fact(emoji, children) { return h('div', { class: 'fact' }, [h('span', { class: 'e', text: emoji, 'aria-hidden': 'true' }), h('span', {}, children)]); }
+  function kpi(label, value, title) { return h('div', { class: 'kpi', title: title }, [h('div', { class: 'k', text: label }), h('div', { class: 'v', text: value })]); }
 
   /** Tasks checked off per day (this week) or per week (last 4 weeks), one bar per kid. */
   function chartCard(r, kids) {
@@ -868,7 +883,7 @@
       h('h2', {}, ['Waiting for you', waiting.length > 1 ? h('button', { class: 'soft-btn good', 'data-busy': '', disabled: state.busy, text: 'Approve all',
         onclick: () => approve(waiting.map(p => p.id), true) }) : null])
     ].concat(waiting.length ? waiting.map(p => h('div', { class: 'row stack', style: colorVars(kidColor(kidOf(p.kid))) }, [
-      h('span', { class: 'ico', text: '🎵' }),
+      h('span', { class: 'ico muted' }, [icon('music')]),
       h('div', { class: 'label' }, [h('span', { text: p.task }), h('div', { class: 'meta', text: p.kid + ' · ' + range(p) })]),
       h('div', { class: 'row-acts' }, [
         h('button', { class: 'soft-btn good', 'data-busy': '', disabled: state.busy, text: 'Approve', 'aria-label': 'Approve ' + p.task, onclick: () => approve([p.id]) }),
@@ -877,7 +892,7 @@
     ])) : [h('div', { class: 'empty', text: 'Nothing waiting. Music practice from the Thursday email shows up here for you to approve.' })]));
 
     const runCard = running.length ? h('section', { class: 'card', style: '--c:#FF8A00' }, [h('h2', {}, ['On the kids\' lists now'])].concat(running.map(p => h('div', { class: 'row', style: colorVars(kidColor(kidOf(p.kid))) }, [
-      h('span', { class: 'ico', text: '🎵' }),
+      h('span', { class: 'ico muted' }, [icon('music')]),
       h('div', { class: 'label' }, [h('span', { text: p.task }), h('div', { class: 'meta', text: p.kid + (p.to_date ? ' · until ' + niceDate(p.to_date) : '') })]),
       h('button', { class: 'soft-btn', text: 'Stop', 'aria-label': 'Stop ' + p.task, onclick: () => ask('Stop "' + p.task + '"?', 'It won\'t show on ' + p.kid + '\'s list from tomorrow.', 'Stop it',
         async () => { const j = await change({ action: 'reject', ids: [p.id] }); if (j) toast('Stopped.'); }, true) })
@@ -924,7 +939,7 @@
     const sheet = $('sheet');
     const close = () => { sheet.classList.add('hidden'); sheet.replaceChildren(); document.removeEventListener('keydown', onKey); };
     const onKey = e => { if (e.key === 'Escape') close(); };
-    const yesBtn = h('button', { class: 'main-btn', style: danger ? '--c:#C62D4A;--on:#FFFFFF' : '', text: yes, onclick: () => { close(); onYes(); } });
+    const yesBtn = h('button', { class: 'main-btn' + (danger ? ' danger' : ''), text: yes, onclick: () => { close(); onYes(); } });
     sheet.replaceChildren(h('div', { class: 'panel', onclick: e => e.stopPropagation() }, [
       h('h3', { text: title }), text ? h('p', { text: text }) : null,
       h('div', { class: 'acts' }, [h('button', { class: 'soft-btn', text: 'Cancel', onclick: close }), yesBtn])
@@ -960,8 +975,8 @@
   // =====================================================================
 
   function start() {
-    // The font loads in the background, so the app never waits for it.
-    document.head.appendChild(h('link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Nunito:wght@600;700;800;900&display=swap' }));
+    // Folding or unfolding the phone changes the layout (Lists shows all three lists side by side when open).
+    WIDE.addEventListener('change', () => render());
 
     state.setup = readLocal(STORE.setup);
     readSetupLink();
