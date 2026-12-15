@@ -1,0 +1,17 @@
+{
+  "id": "./",
+  "name": "Family Board",
+  "short_name": "Family Board",
+  "description": "Mom and Dad's app for the Family Board: lists, the kids' tasks, routines, stats and music practice.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#F6F2FC",
+  "theme_color": "#FF4F8B",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
