@@ -20,7 +20,7 @@ address bar.
 | File | What it is |
 |---|---|
 | `index.html` | The page and its look. Its security rules only let it run its own script and talk to Google's Apps Script. |
-| `app.js` | Everything the app does: Add, Lists, Kids, Stats, Music. Settings (icons, colors, how often it refreshes) are at the top. |
+| `app.js` | Everything the app does: Add, Lists, Kids (with task timers and reminder times), Stats, Music. Settings (icons, colors, how often it refreshes) are at the top. |
 | `sw.js` | Lets the app open with no signal. It keeps a copy of these files only, never list data or the token. |
 | `manifest.webmanifest` | The app's name, colors and icons, for installing. |
 | `icon-*.png` | The app icon. |

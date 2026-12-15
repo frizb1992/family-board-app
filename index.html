@@ -118,6 +118,15 @@
   }
   textarea::placeholder, input::placeholder { color: var(--muted); }
   textarea:focus, input[type="text"]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  /* Timer and reminder time */
+  .timing { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .flabel { font-size: 13px; color: var(--muted); }
+  .unit { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 15px; }
+  .field input { width: 100%; min-width: 0; min-height: 44px; font-size: 16px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+  .field input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .editbox { padding: 4px 0 12px 36px; border-bottom: 1px solid var(--line); }
+  .x[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
   .entry { position: sticky; top: calc(61px + env(safe-area-inset-top)); z-index: 5; margin: 0 -12px; padding: 10px 12px 2px; background: var(--glass); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
   @media (min-width: 720px) { .entry { margin: 0 -16px; padding-left: 16px; padding-right: 16px; } }
   .hint { font-size: 13px; color: var(--muted); margin: 6px 4px 4px; min-height: 1.3em; }
@@ -192,6 +201,7 @@
   .meta { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 13px; color: var(--muted); margin-top: 2px; }
   .tag { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 6px; font-size: 12px; font-weight: 500; background: var(--card2); color: var(--muted); }
   .tag.warm { background: color-mix(in srgb, var(--warn) 14%, var(--card)); color: var(--warn); }
+  .tag.cool { background: var(--accent-soft); color: var(--accent); }
   .row.done .text { text-decoration: line-through; color: var(--muted); }
   .x { width: 44px; height: 44px; flex: none; color: var(--muted); display: grid; place-items: center; border-radius: 10px; margin-right: -8px; }
   .x svg { width: 18px; height: 18px; }

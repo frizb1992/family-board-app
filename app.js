@@ -22,7 +22,7 @@
   // 1. Settings you can change
   // =====================================================================
 
-  const APP_VERSION = '1.1 (Dec 2026)';
+  const APP_VERSION = '1.2 (Dec 2026)';
 
   // Only a Google Apps Script web app address is accepted from a setup link.
   const API_PATTERN = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
@@ -99,6 +99,7 @@
     refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/>',
     gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
     check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+    clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
     x: '<path d="M6 6l12 12M18 6L6 18"/>'
   };
   function icon(name) {
@@ -159,6 +160,25 @@
 
   function saveLocal(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* full or blocked: fine */ } }
   function readLocal(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
+  /** '15:30' -> '3:30 PM' */
+  function hm12(hm) {
+    const p = String(hm || '').split(':').map(Number);
+    if (p.length < 2 || isNaN(p[0])) return '';
+    return ((p[0] + 11) % 12 + 1) + ':' + String(p[1]).padStart(2, '0') + (p[0] < 12 ? ' AM' : ' PM');
+  }
+  /** Tags for a task or routine with a timer or a reminder time. */
+  function timingTags(t) {
+    return [
+      Number(t.minutes) > 0 ? h('span', { class: 'tag cool', text: t.minutes + ' min timer' }) : null,
+      t.at ? h('span', { class: 'tag cool', text: 'Reminder ' + hm12(t.at) }) : null
+    ];
+  }
+  /** Blank, or a whole number of minutes from 1 to 180. Says what's wrong if not. */
+  function timingOk(obj) {
+    const m = String(obj.minutes || '').trim();
+    if (m && !(/^\d+$/.test(m) && Number(m) >= 1 && Number(m) <= 180)) { toast('A timer can be 1 to 180 minutes, or leave it blank.', { bad: true }); return false; }
+    return true;
+  }
   function plural(n, one, many) { return n + ' ' + (n === 1 ? one : (many || one + 's')); }
 
 
@@ -177,7 +197,9 @@
     addWhen: 'tomorrow',   // kid tasks from the Add tab: today or tomorrow
     noteColor: 'yellow',
     kidText: '', kidWhen: 'today', kidIcon: '⭐',
-    routine: { open: false, task: '', icon: '⭐', days: 'all', some: [], today: true },
+    kidTiming: { minutes: '', at: '' },   // timer and reminder time for tasks added on the Kids tab
+    routine: { open: false, task: '', icon: '⭐', days: 'all', some: [], today: true, minutes: '', at: '' },
+    routineEdit: null,     // { key, minutes, at } while a routine's timer and time are being changed
     statsRange: 'week', statsView: 'chart', statsPick: -1,
     offline: false, problem: '', loading: false, statsLoading: false, lastOk: 0, busy: false,
     installEvent: null, setupError: ''
@@ -630,7 +652,7 @@
 
     const picker = h('div', { class: 'kids', role: 'group', 'aria-label': 'Which kid' }, d.kids.map(k => h('button', {
       class: 'kidbtn', style: colorVars(kidColor(k)), 'aria-pressed': String(k.name === kid.name),
-      onclick: () => { state.kid = k.name; saveLocal(STORE.kid, k.name); state.routine.open = false; render(); }
+      onclick: () => { state.kid = k.name; saveLocal(STORE.kid, k.name); state.routine.open = false; state.routineEdit = null; render(); }
     }, [h('span', { class: 'dot' }), k.name])));
 
     const todayCard = h('section', { class: 'card', style: colorVars(c) }, [
@@ -646,6 +668,7 @@
       h('textarea', { id: 'kidText', rows: '3', placeholder: 'One task per line', 'aria-label': 'Tasks for ' + kid.name, value: state.kidText,
         oninput: e => { state.kidText = e.target.value; grow(e.target); } }),
       iconChips('kidIcon'),
+      timingFields(state.kidTiming),
       h('button', { class: 'main-btn wide', 'data-busy': '', disabled: state.busy, text: 'Add to ' + kid.name + '\'s list', onclick: () => addKidTasks(kid) })
     ]);
 
@@ -664,6 +687,7 @@
     else if (Number(t.carried) === 1) tags.push(h('span', { class: 'tag warm', text: 'From yesterday' }));
     if (t.source === 'music') tags.push(h('span', { class: 'tag', text: 'Music' }));
     else if (t.source === 'manual') tags.push(h('span', { class: 'tag', text: 'One-off' }));
+    timingTags(t).forEach(x => { if (x) tags.push(x); });
     const isToday = t.date === state.data.today;
     return h('div', { class: 'row' + (t.done ? ' done' : ''), style: colorVars(c) }, [
       isToday ? h('button', { class: 'tick', 'aria-label': (t.done ? 'Uncheck ' : 'Check off ') + t.task, onclick: () => toggle('Daily', t) }, [h('span', { class: 'box' }, [icon('check')])]) : null,
@@ -687,13 +711,32 @@
     const items = splitItems(state.kidText, false);
     if (!items.length) { toast('Type a task first. One per line for several.'); const t = $('kidText'); if (t) t.focus(); return; }
     if (items.length > MAX_BULK) { toast('That\'s more than ' + MAX_BULK + ' at once.', { bad: true }); return; }
-    const j = await change({ action: 'add_many', tab: 'Daily', kid: kid.name, date: state.kidWhen, icon: state.kidIcon, items: items });
+    if (!timingOk(state.kidTiming)) return;
+    const j = await change({ action: 'add_many', tab: 'Daily', kid: kid.name, date: state.kidWhen, icon: state.kidIcon, items: items,
+      minutes: state.kidTiming.minutes, at: state.kidTiming.at });
     if (!j) return;
     state.kidText = '';
+    state.kidTiming = { minutes: '', at: '' };
     render();
     let msg = j.added ? 'Added ' + plural(j.added, 'task') + ' for ' + state.kidWhen + '.' : '';
     if ((j.skipped || []).length) msg += ' ' + j.skipped.length + (j.skipped.length === 1 ? ' was' : ' were') + ' already there.';
     toast(msg.trim(), j.added ? { action: 'Undo', fn: () => change({ action: 'remove_many', tab: 'Daily', ids: j.ids }) } : {});
+  }
+
+  /**
+   * The "Timer" and "Remind at" boxes. obj keeps what's typed (minutes, at).
+   * On the board, tapping a task with a timer starts it, and it checks itself off when time's up.
+   * At the reminder time the board chimes and shows "Time to start ...".
+   */
+  function timingFields(obj) {
+    return h('div', { class: 'timing' }, [
+      h('label', { class: 'field' }, [h('span', { class: 'flabel', text: 'Timer' }), h('span', { class: 'unit' }, [
+        h('input', { type: 'number', inputmode: 'numeric', min: '1', max: '180', step: '1', placeholder: 'None', value: obj.minutes || '',
+          'aria-label': 'Timer in minutes', oninput: e => { obj.minutes = e.target.value; } }),
+        h('span', { text: 'min' })])]),
+      h('label', { class: 'field' }, [h('span', { class: 'flabel', text: 'Remind at' }),
+        h('input', { type: 'time', value: obj.at || '', 'aria-label': 'Reminder time', oninput: e => { obj.at = e.target.value; } })])
+    ]);
   }
 
   function iconChips(key) {
@@ -705,12 +748,27 @@
 
   function routinesCard(kid, c) {
     const r = state.routine;
-    const list = (kid.routines || []).map(rt => h('div', { class: 'row', style: colorVars(c) }, [
-      h('span', { class: 'ico', text: rt.icon || '⭐' }),
-      h('div', { class: 'label' }, [h('span', { text: rt.task }), h('div', { class: 'meta' }, [
-        h('span', { class: 'tag', text: daysLabel(rt.days) }), rt.today ? h('span', { class: 'tag', text: 'Today' }) : null])]),
-      h('button', { class: 'x', 'aria-label': 'Stop ' + rt.task, onclick: () => stopRoutine(kid, rt) }, [icon('x')])
-    ]));
+    const ed = state.routineEdit;
+    const list = [];
+    (kid.routines || []).forEach(rt => {
+      list.push(h('div', { class: 'row', style: colorVars(c) }, [
+        h('span', { class: 'ico', text: rt.icon || '⭐' }),
+        h('div', { class: 'label' }, [h('span', { text: rt.task }), h('div', { class: 'meta' }, [
+          h('span', { class: 'tag', text: daysLabel(rt.days) }), rt.today ? h('span', { class: 'tag', text: 'Today' }) : null].concat(timingTags(rt)))]),
+        h('button', { class: 'x', 'aria-label': 'Timer and reminder for ' + rt.task, 'aria-pressed': String(!!ed && ed.key === rt.key),
+          onclick: () => { state.routineEdit = ed && ed.key === rt.key ? null : { key: rt.key, minutes: rt.minutes ? String(rt.minutes) : '', at: rt.at || '' }; render(); } }, [icon('clock')]),
+        h('button', { class: 'x', 'aria-label': 'Stop ' + rt.task, onclick: () => stopRoutine(kid, rt) }, [icon('x')])
+      ]));
+      if (ed && ed.key === rt.key) {
+        list.push(h('div', { class: 'editbox' }, [
+          timingFields(ed),
+          h('div', { class: 'row-top' }, [
+            h('button', { class: 'soft-btn', text: 'Cancel', onclick: () => { state.routineEdit = null; render(); } }),
+            h('button', { class: 'main-btn', 'data-busy': '', disabled: state.busy, text: 'Save', onclick: () => saveRoutineTiming(kid, rt) })
+          ])
+        ]));
+      }
+    });
     const parts = [h('h2', {}, ['Routines', h('span', { class: 'sub', text: 'come back by themselves' })])]
       .concat(list.length ? list : [h('div', { class: 'empty', text: 'No routines yet.' })]);
 
@@ -731,6 +789,7 @@
           class: 'chip text', text: dn, 'aria-pressed': String(r.some.indexOf(dn) !== -1),
           onclick: () => { const i = r.some.indexOf(dn); if (i === -1) r.some.push(dn); else r.some.splice(i, 1); render(); }
         }))) : null,
+        timingFields(r),
         runsToday ? h('label', { class: 'check-line' }, [
           h('input', { type: 'checkbox', checked: r.today, onchange: e => { r.today = e.target.checked; } }), 'Put it on today\'s list too']) : null,
         h('div', { class: 'row-top' }, [
@@ -762,11 +821,23 @@
     if (!task) { toast('Type the routine first, like "Go to school".'); const t = $('routineTask'); if (t) t.focus(); return; }
     const days = routineDays();
     if (!days) { toast('Pick at least one day.'); return; }
-    const j = await change({ action: 'routine_add', kid: kid.name, task: task, icon: r.icon, days: days, today: r.today });
+    if (!timingOk(r)) return;
+    const j = await change({ action: 'routine_add', kid: kid.name, task: task, icon: r.icon, days: days, today: r.today, minutes: r.minutes, at: r.at });
     if (!j) return;
-    state.routine = { open: false, task: '', icon: '⭐', days: 'all', some: [], today: true };
+    state.routine = { open: false, task: '', icon: '⭐', days: 'all', some: [], today: true, minutes: '', at: '' };
     render();
     toast('"' + task + '" added for ' + kid.name + ' (' + daysLabel(days).toLowerCase() + ')' + (j.added_today ? ', starting today.' : '.'));
+  }
+
+  async function saveRoutineTiming(kid, rt) {
+    const ed = state.routineEdit;
+    if (!ed || !timingOk(ed)) return;
+    const j = await change({ action: 'routine_edit', key: rt.key, minutes: ed.minutes, at: ed.at });
+    if (!j) return;
+    state.routineEdit = null;
+    render();
+    const parts = [j.minutes ? j.minutes + ' min timer' : 'no timer', j.at ? 'reminder at ' + hm12(j.at) : 'no reminder'];
+    toast('"' + rt.task + '": ' + parts.join(', ') + '.' + (j.changed_today ? ' Today\'s list too.' : ''));
   }
 
   function stopRoutine(kid, rt) {
