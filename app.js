@@ -22,7 +22,7 @@
   // 1. Settings you can change
   // =====================================================================
 
-  const APP_VERSION = '1.2 (Dec 2026)';
+  const APP_VERSION = '1.3 (Dec 2026)';
 
   // Only a Google Apps Script web app address is accepted from a setup link.
   const API_PATTERN = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
@@ -48,6 +48,7 @@
   // The tabs along the bottom: label and color.
   const TABS = [
     { id: 'add', label: 'Add', color: '#FF4F8B', icon: 'plus' },
+    { id: 'cal', label: 'Calendar', color: '#3B5BDB', icon: 'calendar' },
     { id: 'lists', label: 'Lists', color: '#14B8A6', icon: 'list' },
     { id: 'kids', label: 'Kids', color: '#9B5DE5', icon: 'star' },
     { id: 'stats', label: 'Stats', color: '#4C6FFF', icon: 'chart' },
@@ -100,6 +101,9 @@
     gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
     check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
     clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+    calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
+    pin: '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10" r="2.3"/>',
+    swap: '<path d="M5 8h13l-3.5-3.5M19 16H6l3.5 3.5"/>',
     x: '<path d="M6 6l12 12M18 6L6 18"/>'
   };
   function icon(name) {
@@ -138,6 +142,30 @@
   }
   const clockFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Phoenix', hour: 'numeric', minute: '2-digit' });
   function clock(ms) { return clockFmt.format(new Date(ms)); }
+  // Today's date and the time right now in Arizona, whatever time zone the phone is set to.
+  const azFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Phoenix', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  function azNow() {
+    const p = {};
+    azFmt.formatToParts(new Date()).forEach(x => { p[x.type] = x.value; });
+    return { date: p.year + '-' + p.month + '-' + p.day, hm: p.hour + ':' + p.minute };
+  }
+  const LONG_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  function longDate(k) { const d = keyDate(k); return LONG_DAYS[d.getUTCDay()] + ', ' + MONTHS[d.getUTCMonth()] + ' ' + d.getUTCDate(); }
+
+  // Everyone's color from Config: Dad, Mom, the kids, and Family for events with no name.
+  function people() { return (state.data && state.data.people) || []; }
+  function personColor(name) {
+    const p = people().find(x => x.name.toLowerCase() === String(name || '').toLowerCase());
+    return cleanColor(p && p.color, '#8D6CFF');
+  }
+  function familyColor() { return cleanColor((people().find(x => x.kind === 'family') || {}).color, '#43AA8B'); }
+  const TODO_COLOR = '#E8890C';
+  /** Whose to-do it is: a parent's name as Config spells it, or '' for either of you. */
+  function todoFor(r) {
+    const f = String(r['for'] || '').trim().toLowerCase();
+    const p = (state.data.parents || []).find(x => x.name.toLowerCase() === f);
+    return p ? p.name : '';
+  }
 
   function daysLabel(days) {
     const d = String(days || '').trim().toLowerCase();
@@ -364,7 +392,7 @@
     if (!state.data) {
       parts.push(h('div', { class: 'card empty', text: state.offline ? 'Can\'t reach the board yet. Check your signal, then tap refresh.' : 'Loading…' }));
     } else {
-      const screens = { add: addScreen, lists: listsScreen, kids: kidsScreen, stats: statsScreen, music: musicScreen };
+      const screens = { add: addScreen, cal: calScreen, lists: listsScreen, kids: kidsScreen, stats: statsScreen, music: musicScreen };
       parts.push.apply(parts, screens[state.tab]());
     }
     main.replaceChildren.apply(main, parts);
@@ -451,10 +479,12 @@
       ]),
       h('section', { class: 'card' }, [
         h('h2', {}, ['Lists']),
-        h('div', { class: 'grid' }, [
-          choice('To-do', '#E8890C', () => addItems('Todo', {}, 'the to-do list')),
-          choice('Note', NOTE_LOOK[state.noteColor] || NOTE_LOOK.yellow, addNote)
-        ]),
+        h('div', { class: 'grid' }, (d.parents || []).map(p =>
+          choice(p.name + '\'s to-do', personColor(p.name), () => addItems('Todo', { 'for': p.name }, p.name + '\'s to-do list')))
+          .concat([
+            choice('Shared to-do', TODO_COLOR, () => addItems('Todo', { 'for': '' }, 'the shared to-do list')),
+            choice('Note', NOTE_LOOK[state.noteColor] || NOTE_LOOK.yellow, addNote)
+          ])),
         h('div', { class: 'dots', role: 'group', 'aria-label': 'Note color' }, Object.keys(NOTE_LOOK).map(c => h('button', {
           class: 'colordot', style: '--c:' + NOTE_LOOK[c], 'aria-label': c + ' note', 'aria-pressed': String(state.noteColor === c),
           onclick: () => { state.noteColor = c; render(); }
@@ -596,18 +626,60 @@
   function rank(order, c) { const i = order.indexOf(c); return i === -1 ? (c === 'other' ? 999 : 500) : i; }
   function sortDoneLast(rows) { return rows.slice().sort((a, b) => (a.done ? 1 : 0) - (b.done ? 1 : 0)); }
 
+  /**
+   * To-dos in groups: yours first, then the other parent's, then "Shared" (either of you can do it).
+   * Each parent's group shows even when it's empty, so it's always clear whose is whose.
+   */
   function todoList() {
     const rows = state.data.todo || [];
-    if (!rows.length) return [h('div', { class: 'empty', text: 'Nothing on the to-do list.' })];
-    return sortDoneLast(rows).map(r => itemRow('Todo', r, '#E8890C')).concat([clearButton('Todo', rows)]);
+    const me = String(state.setup.w || '').toLowerCase();
+    const parents = (state.data.parents || []).slice().sort((a, b) => (b.name.toLowerCase() === me) - (a.name.toLowerCase() === me));
+    const groups = parents.map(p => ({ name: p.name, label: p.name.toLowerCase() === me ? p.name + ' (you)' : p.name, color: personColor(p.name), rows: [] }));
+    const either = { name: '', label: 'Shared', color: TODO_COLOR, rows: [] };
+    rows.forEach(r => { (groups.find(g => g.name === todoFor(r)) || either).rows.push(r); });
+    if (either.rows.length || !groups.length) groups.push(either);
+    const out = [];
+    groups.forEach(g => {
+      const left = g.rows.filter(r => !r.done).length;
+      out.push(h('div', { class: 'group', style: colorVars(g.color) }, [h('span', { class: 'dot' }), g.label, h('span', { class: 'gcount', text: left ? left + ' to do' : '' })]));
+      if (!g.rows.length) out.push(h('div', { class: 'empty small', text: 'Nothing for ' + g.name + '.' }));
+      sortDoneLast(g.rows).forEach(r => out.push(itemRow('Todo', r, g.color)));
+    });
+    out.push(clearButton('Todo', rows));
+    return out;
   }
 
   function itemRow(tab, r, color) {
+    const meta = [];
+    if (tab === 'Todo') {
+      if (r.added_by && r.added_by !== todoFor(r)) meta.push(h('span', { text: 'Added by ' + r.added_by }));
+      const next = nextTodoFor(r);
+      if (next !== null) meta.push(h('button', {
+        class: 'give', 'aria-label': next ? 'Give "' + r.item + '" to ' + next : 'Make "' + r.item + '" shared', onclick: () => assignTodo(r, next)
+      }, [icon('swap'), next ? 'Give to ' + next : 'Make shared']));
+    } else if (r.added_by) {
+      meta.push(h('span', { text: r.added_by }));
+    }
     return h('div', { class: 'row' + (r.done ? ' done' : ''), style: colorVars(color) }, [
       h('button', { class: 'tick', 'aria-label': (r.done ? 'Uncheck ' : 'Check off ') + r.item, onclick: () => toggle(tab, r) }, [h('span', { class: 'box' }, [icon('check')])]),
-      h('div', { class: 'label' }, [h('span', { class: 'text', text: r.item }), r.added_by ? h('div', { class: 'meta', text: r.added_by }) : null]),
+      h('div', { class: 'label' }, [h('span', { class: 'text', text: r.item }), meta.length ? h('div', { class: 'meta' }, meta) : null]),
       h('button', { class: 'x', 'aria-label': 'Remove ' + r.item, onclick: () => removeItem(tab, r) }, [icon('x')])
     ]);
+  }
+
+  /** Who a to-do goes to next when you tap its arrow: Dad, then Mom, then shared, and around again. */
+  function nextTodoFor(r) {
+    const order = (state.data.parents || []).map(p => p.name).concat(['']);
+    if (order.length < 2) return null;
+    return order[(order.indexOf(todoFor(r)) + 1) % order.length];
+  }
+
+  async function assignTodo(r, forWho) {
+    const before = todoFor(r);
+    const j = await change({ action: 'todo_assign', id: r.id, 'for': forWho });
+    if (!j) return;
+    toast('"' + r.item + '" is ' + (forWho ? forWho + '\'s now.' : 'shared now.'),
+      { action: 'Undo', fn: () => change({ action: 'todo_assign', id: r.id, 'for': before }) });
   }
 
   async function removeItem(tab, r) {
@@ -615,7 +687,7 @@
     if (!j) return;
     toast('Removed "' + r.item + '".', { action: 'Undo', fn: () => change(tab === 'Shopping'
       ? { action: 'add_many', tab: tab, items: [r.item], category: r.category, added_by: r.added_by }
-      : { action: 'add_many', tab: tab, items: [r.item], added_by: r.added_by }) });
+      : { action: 'add_many', tab: tab, items: [r.item], added_by: r.added_by, 'for': todoFor(r) }) });
   }
 
   function clearButton(tab, rows) {
@@ -636,6 +708,93 @@
         if (j) toast('Note removed.', { action: 'Undo', fn: () => change({ action: 'add', tab: 'Notes', text: r.text, color: r.color }) });
       } }, [icon('x')])
     ]));
+  }
+
+  // ----- Calendar tab -----
+  // Times come from the web app already in Arizona time ('2026-12-15T16:00'), so
+  // the app only reads the numbers. It never turns them into a Date, which is
+  // what can shift a time by 7 hours on a phone set to another time zone.
+
+  const CAL_LINK = /^https:\/\/calendar\.google\.com\//;
+
+  function calScreen() {
+    const d = state.data;
+    if (!Array.isArray(d.events)) {
+      return [h('div', { class: 'card empty', text: 'The calendar shows here once the Apps Script update is in (Deploy > New version).' })];
+    }
+    const now = azNow();
+    const count = Number(d.calendar_days) || 8;
+    const days = [];
+    for (let i = 0; i < count; i++) {
+      const k = addDays(d.today, i);
+      if (k >= now.date) days.push(k);     // an old copy from yesterday starts at today
+    }
+    setTimeout(() => {
+      const top = $('top');
+      if (top) document.documentElement.style.setProperty('--toph', top.offsetHeight + 'px');
+    }, 0);
+
+    const chips = h('div', { class: 'daychips', role: 'group', 'aria-label': 'Jump to a day' }, days.map(k => {
+      const n = calDay(k, d).length;
+      return h('button', { class: 'daychip', 'aria-label': dayTitle(k, now) + (n ? ', ' + plural(n, 'event') : ', nothing planned'), onclick: () => {
+        const el = $('day-' + k);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } }, [h('span', { class: 'dname', text: k === now.date ? 'Today' : DAYNAMES[keyDate(k).getUTCDay()] }), h('span', { class: 'dnum', text: String(keyDate(k).getUTCDate()) }), h('span', { class: 'dcount', text: n ? String(n) : '' })]);
+    }));
+
+    const parts = [chips];
+    if (d.calendar_note) parts.push(h('div', { class: 'card problem' }, [h('b', { text: d.calendar_note })]));
+    parts.push(h('div', { class: 'wide-grid cal' }, days.map(k => dayCard(k, d, now))));
+    return parts;
+  }
+
+  function dayTitle(k, now) { return k === now.date ? 'Today' : k === addDays(now.date, 1) ? 'Tomorrow' : LONG_DAYS[keyDate(k).getUTCDay()]; }
+
+  /** A day's events: all-day ones (and ones that last the whole day) first, then by start time. */
+  function calDay(k, d) {
+    return (d.events || [])
+      .filter(e => e.start_date <= k && e.end_date >= k)
+      .map(e => ({ e: e, whole: e.all_day || (e.start_date < k && e.end_date > k) }))
+      .sort((a, b) => (b.whole - a.whole) || (dayStart(a.e, k) < dayStart(b.e, k) ? -1 : dayStart(a.e, k) > dayStart(b.e, k) ? 1 : 0));
+  }
+  function dayStart(e, k) { return e.all_day || e.start_date < k ? '00:00' : String(e.start).slice(11, 16); }
+
+  function dayCard(k, d, now) {
+    const list = calDay(k, d);
+    const p = k.split('-');
+    const dayLink = 'https://calendar.google.com/calendar/r/day/' + Number(p[0]) + '/' + Number(p[1]) + '/' + Number(p[2]);
+    const dinner = d.dinners && d.dinners[k];
+    return h('section', { class: 'card day', id: 'day-' + k }, [
+      h('h2', {}, [dayTitle(k, now), h('span', { class: 'sub', text: k === now.date || k === addDays(now.date, 1) ? longDate(k) : MONTHS[keyDate(k).getUTCMonth()] + ' ' + keyDate(k).getUTCDate() }),
+        h('a', { class: 'daylink', href: dayLink, target: '_blank', rel: 'noopener', 'aria-label': 'Open ' + longDate(k) + ' in Google Calendar', text: 'Open' })]),
+      dinner ? h('div', { class: 'dinner' }, [h('span', { class: 'tag' }, ['Dinner']), h('span', { text: dinner })]) : null,
+      list.length ? h('div', { class: 'evs' }, list.map(x => eventRow(x.e, k, x.whole, now))) : h('div', { class: 'empty small', text: 'Nothing planned.' })
+    ]);
+  }
+
+  function eventRow(e, k, whole, now) {
+    const who = (e.who || []).filter(Boolean);
+    const colors = who.length ? who.map(personColor) : [familyColor()];
+    const startHM = String(e.start || '').slice(11, 16), endHM = String(e.end || '').slice(11, 16);
+    let when;
+    if (whole) when = [h('b', { text: 'All day' })];
+    else if (e.start_date < k) when = [h('span', { class: 'until', text: 'until' }), h('b', { text: hm12(endHM) })];
+    else if (e.end_date > k) when = [h('b', { text: hm12(startHM) }), h('span', { class: 'until', text: 'into ' + DAYNAMES[keyDate(e.end_date).getUTCDay()] })];
+    else when = [h('b', { text: hm12(startHM) }), h('span', { text: hm12(endHM) })];
+    const past = k === now.date && !whole && e.end_date === k && endHM && endHM <= now.hm;
+    const stripe = colors.length === 1 ? colors[0] : 'linear-gradient(' + colors.map((c, i) => c + ' ' + (i * 100 / colors.length) + '% ' + ((i + 1) * 100 / colors.length) + '%').join(', ') + ')';
+    const body = [
+      h('span', { class: 'evbar', style: 'background:' + stripe }),
+      h('span', { class: 'evtime' }, when),
+      h('span', { class: 'evbody' }, [
+        h('span', { class: 'evtitle' }, who.map(n => h('span', { class: 'evwho', style: colorVars(personColor(n)) }, [h('span', { class: 'dot' }), n])).concat([h('span', { text: e.title || '(no title)' })])),
+        e.location ? h('span', { class: 'evplace' }, [icon('pin'), h('span', { text: e.location })]) : null
+      ])
+    ];
+    const label = (who.length ? who.join(' and ') + ': ' : '') + (e.title || 'event') + ', ' + (whole ? 'all day' : hm12(startHM) + ' to ' + hm12(endHM)) + (e.location ? ', at ' + e.location : '');
+    return CAL_LINK.test(String(e.link || ''))
+      ? h('a', { class: 'ev' + (past ? ' past' : ''), href: e.link, target: '_blank', rel: 'noopener', 'aria-label': label + '. Opens in Google Calendar.' }, body)
+      : h('div', { class: 'ev' + (past ? ' past' : ''), 'aria-label': label }, body);
   }
 
   // ----- Kids tab -----
