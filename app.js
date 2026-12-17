@@ -23,7 +23,7 @@
   // 1. Settings you can change
   // =====================================================================
 
-  const APP_VERSION = '1.4 (Dec 2026)';
+  const APP_VERSION = '1.5 (Dec 2026)';
 
   // Only a Google Apps Script web app address is accepted from a setup link.
   const API_PATTERN = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
@@ -53,7 +53,7 @@
     { id: 'lists', label: 'Lists', color: '#14B8A6', icon: 'list' },
     { id: 'kids', label: 'Kids', color: '#9B5DE5', icon: 'star' },
     { id: 'stats', label: 'Stats', color: '#4C6FFF', icon: 'chart' },
-    { id: 'music', label: 'Music', color: '#FF8A00', icon: 'music' }
+    { id: 'inbox', label: 'Inbox', color: '#FF8A00', icon: 'inbox' }
   ];
 
   // What this phone remembers (only on this phone).
@@ -105,6 +105,11 @@
     calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
     pin: '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10" r="2.3"/>',
     swap: '<path d="M5 8h13l-3.5-3.5M19 16H6l3.5 3.5"/>',
+    inbox: '<path d="M4 13.5l2.4-7A2 2 0 0 1 8.3 5h7.4a2 2 0 0 1 1.9 1.5l2.4 7V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M4 13.5h4.5l1.5 2.5h4l1.5-2.5H20"/>',
+    cart: '<path d="M3.5 4.5h2.2l2.1 10.2a1.5 1.5 0 0 0 1.5 1.2h7.6a1.5 1.5 0 0 0 1.5-1.1l1.6-6.3H6.6"/><circle cx="9.5" cy="19.5" r="1.3"/><circle cx="17" cy="19.5" r="1.3"/>',
+    note: '<path d="M5 4.5h14v9.5l-5.5 5.5H5z"/><path d="M13.5 19.5V14H19"/>',
+    mail: '<rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="M4 7l8 6 8-6"/>',
+    alert: '<path d="M12 4l9 16H3z"/><path d="M12 10v4.5M12 17.5h.01"/>',
     x: '<path d="M6 6l12 12M18 6L6 18"/>'
   };
   function icon(name) {
@@ -269,9 +274,9 @@
   // =====================================================================
 
   /** Sends one request. The token goes inside the body, never in the address. */
-  async function api(body) {
+  async function api(body, waitMs) {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 30000);
+    const timer = setTimeout(() => ac.abort(), waitMs || 30000);
     try {
       const r = await fetch(state.setup.u, {
         method: 'POST',
@@ -493,7 +498,7 @@
     if (!state.data) {
       parts.push(h('div', { class: 'card empty', text: state.offline ? 'Can\'t reach the board yet. Check your signal, then tap refresh.' : 'Loading…' }));
     } else {
-      const screens = { add: addScreen, cal: calScreen, lists: listsScreen, kids: kidsScreen, stats: statsScreen, music: musicScreen };
+      const screens = { add: addScreen, cal: calScreen, lists: listsScreen, kids: kidsScreen, stats: statsScreen, inbox: inboxScreen };
       parts.push.apply(parts, screens[state.tab]());
       parts.push(selectBar());
     }
@@ -518,11 +523,12 @@
   }
 
   function paintNav() {
-    const pending = state.data ? (state.data.pending || []).filter(p => String(p.status).toLowerCase() === 'pending').length : 0;
+    // The Inbox badge: suggestions from emails plus music practice, waiting for you.
+    const pending = state.data ? inboxRows().length + waitingMusic().length : 0;
     $('navInner').replaceChildren.apply($('navInner'), TABS.map(t => h('button', {
       class: 'navbtn', style: colorVars(t.color), 'aria-current': state.tab === t.id ? 'page' : null,
       onclick: () => goTab(t.id)
-    }, [h('span', { class: 'ic' }, [icon(t.icon)]), t.label, t.id === 'music' && pending ? h('span', { class: 'badge', text: String(pending), 'aria-label': pending + ' waiting' }) : null])));
+    }, [h('span', { class: 'ic' }, [icon(t.icon)]), t.label, t.id === 'inbox' && pending ? h('span', { class: 'badge', text: String(pending), 'aria-label': pending + ' waiting' }) : null])));
   }
 
   function goTab(id) {
@@ -996,10 +1002,13 @@
    * calendar, so it shows on the board and in Google Calendar too. To change or delete an
    * event, tap it: it opens in Google Calendar.
    * f: what to start with, like { date: '2026-12-20' }. If saving fails, the form comes back as it was.
+   * opts (can be left out): { heading, button, note, submit(body, f, names) } for the Inbox's "Fix"
+   * button, which uses the same form and then approves the event instead of adding a new one.
    */
-  function eventForm(f, problem) {
+  function eventForm(f, problem, opts) {
     const d = state.data;
     if (!d) return;
+    opts = opts || {};
     f = Object.assign({ title: '', who: [], date: d.today, allDay: false, start: '', end: '', location: '' }, f);
     const lastDay = addDays(d.today, 366);
     const names = people().filter(p => p.kind !== 'family').map(p => p.name);
@@ -1017,7 +1026,8 @@
         draw();
       })).concat([whoChip('Family', familyColor(), !f.who.length, () => { f.who = []; draw(); })]);
       sheet.replaceChildren(h('div', { class: 'panel form', onclick: e => e.stopPropagation() }, [
-        h('h3', { text: 'New event' }),
+        h('h3', { text: opts.heading || 'New event' }),
+        opts.note ? h('p', { class: 'lead', style: 'margin:-4px 0 10px', text: opts.note }) : null,
         error ? h('p', { class: 'formerr', role: 'alert', text: error }) : null,
         h('input', { type: 'text', id: 'evTitle', maxlength: '80', placeholder: 'What is it? Like "Soccer practice"', 'aria-label': 'What the event is', value: f.title,
           oninput: e => { f.title = e.target.value; } }),
@@ -1039,7 +1049,7 @@
           oninput: e => { f.location = e.target.value; } }),
         h('div', { class: 'acts' }, [
           h('button', { class: 'soft-btn', text: 'Cancel', onclick: close }),
-          h('button', { class: 'main-btn', text: 'Add event', onclick: save })
+          h('button', { class: 'main-btn', text: opts.button || 'Add event', onclick: save })
         ])
       ]));
       const el = $(focusId || '');
@@ -1057,6 +1067,7 @@
       close();
       const body = { action: 'event_add', title: title, who: f.who.slice(), date: f.date, all_day: f.allDay,
         start: f.allDay ? '' : f.start, end: f.allDay ? '' : f.end, location: f.location.replace(/\s+/g, ' ').trim() };
+      if (opts.submit) { opts.submit(body, f, names); return; }
       toast('Adding "' + title + '" to the calendar…');
       change(body, data => addEventLocal(data, body, names), {
         failed: j => eventForm(f, (j && j.error) || 'No connection, so it didn\'t save. Try again when you have signal.')
@@ -1451,40 +1462,247 @@
       ])) : [h('div', { class: 'empty', text: 'Nothing carried over. Nice.' })]));
   }
 
-  // ----- Music tab -----
+  // ----- Inbox tab -----
+  //
+  // What Claude found in forwarded emails, one card per email, waiting for one of you to
+  // approve it. Music practice waits here too. Nothing reaches the board until you approve it.
 
-  function musicScreen() {
+  // How each kind of suggestion looks: its icon and its tag.
+  const KIND_LOOK = {
+    event: ['calendar', 'Calendar'], task: ['star', 'Kid task'], shopping: ['cart', 'Shopping'],
+    todo: ['check', 'To-do'], note: ['note', 'Note'], nothing: ['mail', ''], problem: ['alert', '']
+  };
+
+  function inboxRows() { return ((state.data && state.data.inbox) || []).filter(r => String(r.status).toLowerCase() === 'pending'); }
+  function waitingMusic() { return ((state.data && state.data.pending) || []).filter(p => String(p.status).toLowerCase() === 'pending'); }
+  /** 'Teacher Name <teacher@school.org>' -> 'Teacher Name' */
+  function senderName(from) {
+    const s = String(from || '').trim();
+    const m = s.match(/^"?([^"<]+?)"?\s*<[^<>]+>$/);
+    return m ? m[1].trim() : s;
+  }
+  /** Who sent it, for matching: their email address if there is one, otherwise their name. */
+  function senderKey(from) {
+    const m = String(from || '').match(/[^\s<>"']+@[^\s<>"']+/);
+    return (m ? m[0] : String(from || '')).trim().toLowerCase();
+  }
+  /** '2026-12-17T15:04' -> 'Today 3:04 PM' */
+  function whenLabel(stamp) {
+    const m = String(stamp || '').match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/);
+    return m ? dayLabel(m[1]) + ' ' + hm12(m[2]) : '';
+  }
+  function whoAmI() { return (state.setup && state.setup.w) || ''; }
+
+  function inboxScreen() {
     const d = state.data;
-    const all = d.pending || [];
-    const waiting = all.filter(p => String(p.status).toLowerCase() === 'pending');
-    const running = all.filter(p => String(p.status).toLowerCase() === 'approved');
-    const kidOf = name => (d.kids || []).find(k => k.name === name);
-    const md = k => { const d = keyDate(k); return MONTHS[d.getUTCMonth()] + ' ' + d.getUTCDate(); };
-    const range = p => {
-      if (!p.from_date || !p.to_date) return p.to_date ? 'until ' + md(p.to_date) : '';
-      return p.from_date.slice(0, 7) === p.to_date.slice(0, 7) ? md(p.from_date) + '–' + keyDate(p.to_date).getUTCDate() : md(p.from_date) + ' – ' + md(p.to_date);
-    };
+    const imp = d.importer || null;
+    // One card per email, newest first.
+    const emails = [];
+    inboxRows().forEach(r => {
+      let g = emails.find(e => e.id === r.email_id);
+      if (!g) { g = { id: r.email_id, subject: r.subject, from: r.from, received: r.received_at, summary: r.note, rows: [] }; emails.push(g); }
+      g.rows.push(r);
+    });
+    emails.sort((a, b) => (a.received < b.received ? 1 : a.received > b.received ? -1 : 0));
+    const nothing = !emails.length && !waitingMusic().length;
+    return [
+      imp && imp.problem ? h('div', { class: 'card problem' }, [h('b', { text: imp.problem })]) : null,
+      nothing ? h('div', { class: 'card empty', text: imp ? 'Nothing waiting. Forward a school or teacher email to the address below, and what Claude finds shows up here for you to approve.'
+        : 'Nothing waiting. Music practice from the teacher\'s email shows up here for you to approve.' }) : null
+    ].concat(emails.map(emailCard), [musicWaitCard(), musicRunCard(), importCard(imp)]);
+  }
 
-    const waitCard = h('section', { class: 'card', style: '--c:#FF8A00' }, [
-      h('h2', {}, ['Waiting for you', waiting.length > 1 ? h('button', { class: 'soft-btn good', text: 'Approve all',
+  function emailCard(g) {
+    const real = g.rows.filter(r => r.kind !== 'nothing' && r.kind !== 'problem');
+    return h('section', { class: 'card mailcard', style: '--c:#FF8A00' }, [
+      h('h2', {}, [h('span', { text: g.subject || '(no subject)' }),
+        real.length > 1 ? h('button', { class: 'soft-btn good', text: 'Approve all', onclick: () => approveInbox(real) }) : null]),
+      h('div', { class: 'meta', text: [senderName(g.from), whenLabel(g.received)].filter(Boolean).join(' · ') }),
+      g.summary ? h('p', { class: 'lead', text: g.summary }) : null
+    ].concat(g.rows.map(inboxRow)));
+  }
+
+  /** One suggestion: what it is, where it would go, and the buttons. */
+  function inboxRow(r) {
+    const look = KIND_LOOK[r.kind] || KIND_LOOK.note;
+    if (r.kind === 'nothing' || r.kind === 'problem') {
+      return h('div', { class: 'row stack' }, [
+        h('span', { class: 'ico muted' }, [icon(look[0])]),
+        h('div', { class: 'label' }, [h('span', { text: r.kind === 'problem' ? 'Couldn\'t read this email. ' + r.title : 'Nothing to put on the board.' })]),
+        h('div', { class: 'row-acts' }, [h('button', { class: 'soft-btn', text: 'OK', 'aria-label': 'Clear this from the inbox', onclick: () => approveInbox([r]) })])
+      ]);
+    }
+    const who = String(r.who || '').split(',').map(n => n.trim()).filter(Boolean);
+    const color = r.kind === 'shopping' ? (CATEGORY_LOOK[String(r.category).toLowerCase()] || CATEGORY_LOOK.other)[0]
+      : r.kind === 'todo' ? TODO_COLOR : r.kind === 'note' ? '#E0B400' : who.length === 1 ? personColor(who[0]) : familyColor();
+    const meta = [h('span', { class: 'tag', text: look[1] })];
+    const add = text => { if (text) meta.push(h('span', { text: text })); };
+    if (r.kind === 'event') {
+      add(who.length ? who.join(', ') : 'Family');
+      add(r.end_date && r.end_date > r.date ? niceDate(r.date) + ' – ' + niceDate(r.end_date) : dayLabel(r.date));
+      add(r.all_day || !r.start ? 'All day' : hm12(r.start) + (r.end ? ' – ' + hm12(r.end) : ''));
+      add(r.place);
+    } else if (r.kind === 'task') {
+      add(r.who); add('on ' + dayLabel(r.date) + '\'s list');
+    } else if (r.kind === 'shopping') {
+      add(r.category);
+    } else if (r.kind === 'todo') {
+      add(todoFor(r) || 'Either of you');
+    } else if (r.kind === 'note') {
+      add('Sticky note on the board');
+    }
+    return h('div', { class: 'row stack', style: colorVars(color) }, [
+      h('span', { class: 'ico muted' }, [icon(look[0])]),
+      h('div', { class: 'label' }, [h('span', { text: r.title }), h('div', { class: 'meta' }, meta)]),
+      h('div', { class: 'row-acts' }, [
+        r.kind === 'event' ? h('button', { class: 'soft-btn', text: 'Fix', 'aria-label': 'Change ' + r.title + ' before approving it', onclick: () => fixEvent(r) }) : null,
+        h('button', { class: 'soft-btn good', text: 'Approve', 'aria-label': 'Approve ' + r.title, onclick: () => approveInbox([r]) }),
+        h('button', { class: 'soft-btn bad', text: 'No', 'aria-label': 'Say no to ' + r.title, onclick: () => rejectInbox(r) })
+      ])
+    ]);
+  }
+
+  /** Takes suggestions off the screen while they save. */
+  function dropInbox(ids) { return d => { d.inbox = (d.inbox || []).filter(r => ids.indexOf(r.id) === -1); }; }
+
+  function approveInbox(rows) {
+    const ids = rows.map(r => r.id);
+    change({ action: 'inbox_approve', ids: ids, added_by: whoAmI() }, dropInbox(ids)).then(j => {
+      if (!j) return;
+      // Some went on and some couldn't (the ones that couldn't come back with the reason).
+      if (j.problems && j.problems.length) toast('Couldn\'t add ' + j.problems[0], { bad: true });
+      else if (j.notes && j.notes.length) toast(j.notes[0]);
+      else toast(approvedText(rows));
+    });
+  }
+  function approvedText(rows) {
+    const real = rows.filter(r => r.kind !== 'nothing' && r.kind !== 'problem');
+    if (!real.length) return 'Cleared.';
+    if (real.length > 1) return 'Approved all ' + real.length + '.';
+    const r = real[0];
+    return {
+      event: '"' + r.title + '" is on the calendar.',
+      task: 'On ' + r.who + '\'s list for ' + dayLabel(r.date) + '.',
+      shopping: 'On the shopping list.',
+      todo: 'On the to-do list.',
+      note: 'The note is on the board.'
+    }[r.kind] || 'Approved.';
+  }
+  function rejectInbox(r) {
+    change({ action: 'inbox_reject', ids: [r.id] }, dropInbox([r.id])).then(j => { if (j) toast('Left off.'); });
+  }
+
+  /** "Fix": the event form, filled in with what Claude found. Saving it approves the event. */
+  function fixEvent(r) {
+    const f = { title: r.title, who: String(r.who || '').split(',').map(n => n.trim()).filter(Boolean), date: r.date,
+      allDay: !!r.all_day || !r.start, start: r.start || '', end: r.end || '', location: r.place || '' };
+    const opts = {
+      heading: 'Fix, then approve',
+      button: 'Approve',
+      note: r.end_date && r.end_date > r.date ? 'It lasts until ' + niceDate(r.end_date) + '. Moving the first day makes it a one-day event.' : '',
+      submit: (body, form, names) => {
+        toast('Adding "' + body.title + '" to the calendar…');
+        const edit = { title: body.title, who: body.who, date: body.date, all_day: body.all_day, start: body.start, end: body.end, location: body.location };
+        change({ action: 'inbox_approve', ids: [r.id], added_by: whoAmI(), edit: edit }, d => { dropInbox([r.id])(d); addEventLocal(d, body, names); }, {
+          failed: j => eventForm(form, (j && j.error) || 'No connection, so it didn\'t save. Try again when you have signal.', opts)
+        }).then(j => { if (j) toast('"' + body.title + '" is on the calendar for ' + dayLabel(body.date) + '.'); });
+      }
+    };
+    eventForm(f, '', opts);
+  }
+
+  /** The forwarding address, "Check now", and what Claude has cost this month. */
+  function importCard(imp) {
+    if (!imp) return null;   // a web app from before email import
+    const ready = imp.on && imp.key;
+    const copy = () => {
+      const done = () => toast('Copied. Forward school and teacher emails to it.');
+      const hold = () => toast('Press and hold the address to copy it.');
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(imp.address).then(done, hold);
+      else hold();
+    };
+    const status = !imp.key ? 'Not ready yet: the Claude key isn\'t set. See the setup steps.'
+      : !imp.on ? 'Not turned on yet: run setupImport in Apps Script.'
+      : 'Checks every 10 minutes' + (imp.last_run ? ' · last ' + whenLabel(imp.last_run) : '') +
+        ' · Claude this month $' + Number(imp.cost || 0).toFixed(2) + ' of $' + imp.limit;
+    return h('section', { class: 'card' }, [
+      h('h2', {}, ['Add from email', ready ? h('button', { class: 'soft-btn', text: state.checking ? 'Checking…' : 'Check now', disabled: !!state.checking, onclick: checkNow }) : null]),
+      h('p', { class: 'lead', style: 'margin:0', text: 'Forward an email from school, a teacher or a coach to this address. Claude reads it, and any PDF or picture with it, and puts what it finds here for you to approve.' }),
+      imp.address ? h('div', { class: 'addr' }, [h('code', { text: imp.address }), h('button', { class: 'soft-btn', text: 'Copy', onclick: copy })]) : null,
+      h('div', { class: 'meta', text: status })
+    ]);
+  }
+
+  /** Checks for forwarded emails right now. Claude can take a little while to read them. */
+  async function checkNow() {
+    if (state.checking || !state.setup) return;
+    state.checking = true;
+    render();
+    const changesBefore = changeCount;
+    try {
+      const j = await api({ action: 'inbox_check' }, 180000);
+      if (j && j.ok) {
+        if (j.data && changeCount === changesBefore && !savingCount()) { savedNoData = []; setData(j.data); }
+        toast(j.checked ? 'Read ' + plural(j.checked, 'email') + ', found ' + plural(j.found, 'thing') + '.' + (j.waiting ? ' ' + j.waiting + ' more next time.' : '')
+          : (j.message || 'No new emails.'));
+      } else {
+        toast(notAllowed(j) ? NOT_ALLOWED_TEXT : ((j && j.error) || 'Couldn\'t check right now.'), { bad: true });
+      }
+    } catch (e) {
+      toast('No connection, so it couldn\'t check. Try again when you have signal.', { bad: true });
+    }
+    state.checking = false;
+    paintTop();
+    render();
+  }
+
+  // ----- Music practice (in the Inbox tab) -----
+  //
+  // Practice from the music teacher's email runs every music day until the teacher's next
+  // email is approved. Practice added straight to the sheet runs until its to_date.
+
+  function musicRange(p) {
+    const md = k => { const d = keyDate(k); return MONTHS[d.getUTCMonth()] + ' ' + d.getUTCDate(); };
+    if (p.from) return 'starts ' + dayLabel(p.from_date) + ', until the next email';
+    if (!p.from_date || !p.to_date) return p.to_date ? 'until ' + md(p.to_date) : '';
+    return p.from_date.slice(0, 7) === p.to_date.slice(0, 7) ? md(p.from_date) + '–' + keyDate(p.to_date).getUTCDate() : md(p.from_date) + ' – ' + md(p.to_date);
+  }
+  function kidOf(name) { return (state.data.kids || []).find(k => k.name === name); }
+
+  function musicWaitCard() {
+    const waiting = waitingMusic();
+    if (!waiting.length) return null;
+    return h('section', { class: 'card', style: '--c:#FF8A00' }, [
+      h('h2', {}, ['Music practice', waiting.length > 1 ? h('button', { class: 'soft-btn good', text: 'Approve all',
         onclick: () => approve(waiting.map(p => p.id), true) }) : null])
-    ].concat(waiting.length ? waiting.map(p => h('div', { class: 'row stack', style: colorVars(kidColor(kidOf(p.kid))) }, [
+    ].concat(waiting.map(p => h('div', { class: 'row stack', style: colorVars(kidColor(kidOf(p.kid))) }, [
       h('span', { class: 'ico muted' }, [icon('music')]),
-      h('div', { class: 'label' }, [h('span', { text: p.task }), h('div', { class: 'meta', text: p.kid + ' · ' + range(p) })]),
+      h('div', { class: 'label' }, [h('span', { text: p.task }),
+        h('div', { class: 'meta', text: [p.kid, senderName(p.from), musicRange(p)].filter(Boolean).join(' · ') })]),
       h('div', { class: 'row-acts' }, [
         h('button', { class: 'soft-btn good', text: 'Approve', 'aria-label': 'Approve ' + p.task, onclick: () => approve([p.id]) }),
         h('button', { class: 'soft-btn bad', text: 'No', 'aria-label': 'Say no to ' + p.task, onclick: () => reject(p) })
       ])
-    ])) : [h('div', { class: 'empty', text: 'Nothing waiting. Music practice from the Thursday email shows up here for you to approve.' })]));
+    ]))));
+  }
 
-    const runCard = running.length ? h('section', { class: 'card', style: '--c:#FF8A00' }, [h('h2', {}, ['On the kids\' lists now'])].concat(running.map(p => h('div', { class: 'row', style: colorVars(kidColor(kidOf(p.kid))) }, [
+  function musicRunCard() {
+    const today = state.data.today;
+    const running = (state.data.pending || []).filter(p => String(p.status).toLowerCase() === 'approved');
+    if (!running.length) return null;
+    // From an email: "until the next email", or the day it ends once the next email is approved.
+    const until = p => {
+      if (!p.from) return p.to_date ? 'until ' + niceDate(p.to_date) : '';
+      const replaced = running.some(q => q !== p && q.kid === p.kid && senderKey(q.from) === senderKey(p.from) && q.from_date > p.from_date);
+      if (replaced) return p.to_date < today ? 'ended' : 'last day ' + dayLabel(p.to_date);
+      return p.from_date > today ? 'starts ' + dayLabel(p.from_date) + ', until the next email' : 'until the next email';
+    };
+    return h('section', { class: 'card', style: '--c:#FF8A00' }, [h('h2', {}, ['On the kids\' lists now'])].concat(running.map(p => h('div', { class: 'row', style: colorVars(kidColor(kidOf(p.kid))) }, [
       h('span', { class: 'ico muted' }, [icon('music')]),
-      h('div', { class: 'label' }, [h('span', { text: p.task }), h('div', { class: 'meta', text: p.kid + (p.to_date ? ' · until ' + niceDate(p.to_date) : '') })]),
+      h('div', { class: 'label' }, [h('span', { text: p.task }), h('div', { class: 'meta', text: [p.kid, until(p)].filter(Boolean).join(' · ') })]),
       h('button', { class: 'soft-btn', text: 'Stop', 'aria-label': 'Stop ' + p.task, onclick: () => ask('Stop "' + p.task + '"?', 'It won\'t show on ' + p.kid + '\'s list from tomorrow.', 'Stop it',
         () => change({ action: 'reject', ids: [p.id] }, setStatus([p.id], 'rejected')).then(j => { if (j) toast('Stopped.'); }), true) })
-    ])))) : null;
-
-    return [waitCard, runCard];
+    ]))));
   }
 
   /** Shows music practice as approved or said no to, while it saves. */
@@ -1493,7 +1711,8 @@
   }
   function approve(ids, all) {
     change({ action: 'approve', ids: ids }, setStatus(ids, 'approved')).then(j => {
-      if (j) toast((all ? 'All approved.' : 'Approved.') + (j.added_today ? ' It\'s on today\'s list.' : ' It starts on the next music day.'));
+      if (j) toast((all ? 'All approved.' : 'Approved.') + (j.added_today ? ' It\'s on today\'s list.' : ' It starts on the next music day.') +
+        (j.ended ? ' Last week\'s practice ends the day before.' : ''));
     });
   }
   function reject(p) {
@@ -1572,7 +1791,8 @@
     const saved = readLocal(STORE.data);
     if (state.setup && saved && saved.data) { state.server = saved.data; relayer(); state.lastOk = saved.at || 0; }
     state.stats = state.setup ? readLocal(STORE.stats) : null;
-    const tab = readLocal(STORE.tab);
+    let tab = readLocal(STORE.tab);
+    if (tab === 'music') tab = 'inbox';   // the Music tab became the Inbox in 1.5
     if (TABS.some(t => t.id === tab)) state.tab = tab;
     state.kid = readLocal(STORE.kid) || '';
     if (state.data && !(state.data.kids || []).some(k => k.name === state.kid)) state.kid = (state.data.kids[0] || {}).name || '';

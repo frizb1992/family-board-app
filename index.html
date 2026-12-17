@@ -261,6 +261,14 @@
   .row.stack .label { flex: 1 1 calc(100% - 40px); }
   .row-acts { display: flex; gap: 8px; flex: 1 1 100%; padding-left: 36px; }
   .row-acts .soft-btn { flex: 1; }
+  /* Inbox: the forwarding address */
+  .addr { display: flex; align-items: center; gap: 8px; margin: 12px 0 8px; }
+  .addr code {
+    flex: 1; min-width: 0; padding: 10px 12px; border-radius: 10px; background: var(--card2); color: var(--ink);
+    font: 500 15px/1.3 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all;
+  }
+  .mailcard > .meta { margin: -6px 0 0; }
+  .mailcard > .lead { margin: 6px 0 4px; }
   @media (min-width: 600px) {
     .row.stack { flex-wrap: nowrap; }
     .row.stack .label { flex: 1; }
