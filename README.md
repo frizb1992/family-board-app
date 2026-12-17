@@ -20,7 +20,7 @@ address bar.
 | File | What it is |
 |---|---|
 | `index.html` | The page and its look. Its security rules only let it run its own script and talk to Google's Apps Script. Tapping a calendar event opens Google Calendar as a normal link. |
-| `app.js` | Everything the app does: Add, Calendar (today and the next 7 days, in Arizona time), Lists (to-dos grouped by parent), Kids (with task timers and reminder times), Stats, Music. Settings (icons, colors, how often it refreshes) are at the top. |
+| `app.js` | Everything the app does: Add, Calendar (today and the next 7 days, in Arizona time, and adding events), Lists (to-dos grouped by parent), Kids (with task timers and reminder times), Stats, Music. A change shows on screen at once and saves in the background, one at a time; if it doesn't save, it comes back off. Lists and kid tasks can be picked several at a time to remove. Settings (icons, colors, how often it refreshes) are at the top. |
 | `sw.js` | Lets the app open with no signal. It keeps a copy of these files only, never list data or the token. |
 | `manifest.webmanifest` | The app's name, colors and icons, for installing. |
 | `icon-*.png` | The app icon. |

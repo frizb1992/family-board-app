@@ -6,7 +6,8 @@
  *     The part after "#setup=" holds the web app address, your parent token and your name.
  *     It's read here, saved on this phone, and wiped from the address bar. It never goes to GitHub.
  *   - After that, the app asks the web app for everything ("parent_load") when it opens,
- *     every minute while it's on screen, and after every change.
+ *     and every minute while it's on screen. A change shows on screen at once and saves in
+ *     the background (see "Changes" in section 4).
  *   - Every request is a POST with the token inside the body, sent as text/plain
  *     (the same way the board talks to the web app).
  *   - Text from the sheet is only ever shown with textContent, so nothing typed into
@@ -22,7 +23,7 @@
   // 1. Settings you can change
   // =====================================================================
 
-  const APP_VERSION = '1.3 (Dec 2026)';
+  const APP_VERSION = '1.4 (Dec 2026)';
 
   // Only a Google Apps Script web app address is accepted from a setup link.
   const API_PATTERN = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
@@ -214,9 +215,14 @@
   // 3. What the app is showing, and the setup link
   // =====================================================================
 
+  function newRoutineForm() {
+    return { open: false, task: '', icon: '⭐', days: 'all', some: [], today: true, minutes: '', at: '', also: {} };
+  }
+
   const state = {
     setup: null,           // { u: web app address, t: parent token, w: 'Dad' or 'Mom' }
-    data: null,            // the last answer to parent_load
+    server: null,          // the last data from the web app
+    data: null,            // what's on screen: the web app's data plus changes still saving
     stats: null,           // the last answer to stats
     tab: 'add',
     kid: '',
@@ -226,10 +232,12 @@
     noteColor: 'yellow',
     kidText: '', kidWhen: 'today', kidIcon: '⭐',
     kidTiming: { minutes: '', at: '' },   // timer and reminder time for tasks added on the Kids tab
-    routine: { open: false, task: '', icon: '⭐', days: 'all', some: [], today: true, minutes: '', at: '' },
+    kidAlso: {},           // other kids ticked under "Add tasks" ("<name> too")
+    routine: newRoutineForm(),
     routineEdit: null,     // { key, minutes, at } while a routine's timer and time are being changed
     statsRange: 'week', statsView: 'chart', statsPick: -1,
-    offline: false, problem: '', loading: false, statsLoading: false, lastOk: 0, busy: false,
+    select: null,          // { tab, ids } while picking several rows to remove
+    offline: false, problem: '', loading: false, statsLoading: false, lastOk: 0,
     installEvent: null, setupError: ''
   };
 
@@ -248,7 +256,7 @@
       const changed = !state.setup || state.setup.t !== t || state.setup.u !== u;
       state.setup = { u: u, t: t, w: w };
       saveLocal(STORE.setup, state.setup);
-      if (changed) { state.data = null; state.stats = null; saveLocal(STORE.data, null); saveLocal(STORE.stats, null); }
+      if (changed) { state.server = null; state.data = null; state.stats = null; saveLocal(STORE.data, null); saveLocal(STORE.stats, null); }
       state.justSetUp = true;
     } catch (e) {
       state.setupError = 'That setup link didn\'t work. Copy it again from Show my links.';
@@ -277,13 +285,15 @@
     }
   }
 
+  /** New data from the web app. Changes that haven't saved yet stay on screen on top of it. */
   function setData(d) {
-    state.data = d;
+    state.server = d;
     state.lastOk = Date.now();
     state.offline = false;
     state.problem = '';
     saveLocal(STORE.data, { data: d, at: state.lastOk });
-    const kids = d.kids || [];
+    relayer();
+    const kids = state.data.kids || [];
     if (!kids.some(k => k.name === state.kid)) state.kid = kids.length ? kids[0].name : '';
   }
 
@@ -295,12 +305,20 @@
   /** Asks for everything the app shows. If it fails, the last data stays on screen. */
   async function load() {
     if (!state.setup || state.loading) return;
+    if (savingCount()) return;   // changes are saving; the last one brings fresh data back
     state.loading = true;
+    const changesBefore = changeCount;
     paintTop();
     try {
       const j = await api({ action: 'parent_load' });
-      if (j && j.ok) setData(j);
-      else state.problem = notAllowed(j) ? NOT_ALLOWED_TEXT : ((j && j.error) || 'Something went wrong.');
+      if (changeCount !== changesBefore || savingCount()) {
+        // You changed something while this was loading. That change's answer is newer, so this one is dropped.
+      } else if (j && j.ok) {
+        savedNoData = [];
+        setData(j);
+      } else {
+        state.problem = notAllowed(j) ? NOT_ALLOWED_TEXT : ((j && j.error) || 'Something went wrong.');
+      }
     } catch (e) {
       state.offline = true;
     }
@@ -321,46 +339,129 @@
     if (state.tab === 'stats') render();
   }
 
-  /**
-   * Sends a change. The answer comes back with fresh data, so the screen updates at once.
-   * Returns the answer, or null if it didn't work (a message is shown).
-   */
-  async function change(body) {
-    state.busy = true;
-    paintBusy();
-    try {
-      const j = await api(Object.assign({ fresh: true }, body));
-      if (!j || !j.ok) {
-        if (notAllowed(j)) state.problem = NOT_ALLOWED_TEXT;
-        toast((j && j.error) || 'That didn\'t save. Try again.', { bad: true });
-        return null;
-      }
-      if (j.data) setData(j.data);
-      return j;
-    } catch (e) {
-      state.offline = true;
-      toast('No connection. Try again when you have signal.', { bad: true });
-      return null;
-    } finally {
-      state.busy = false;
-      paintTop();
-      render();
-    }
+  // ----- Changes: on screen at once, saved in the background -----
+  //
+  // A change (add, remove, check off, ...) shows on screen the moment you tap. Then it goes to
+  // the web app in the background, one at a time, in the order you made them, so you can keep
+  // going. "Saving…" shows at the top until they're all saved. If one doesn't save, it comes
+  // back off the screen and a message says why.
+  //
+  // How the screen stays right: state.server is the last data the web app sent. What's on
+  // screen (state.data) is that, with every change that isn't saved yet laid on top of it.
+  // Each change brings a small "apply" function that lays it on top.
+
+  const outbox = [];        // changes waiting to go, oldest first
+  let sending = null;       // the change on its way right now
+  let savedNoData = [];     // changes that saved, but the data showing them hasn't come back yet
+  let changeCount = 0;      // goes up with every change, so an older refresh can't undo a newer change
+  let tmpCount = 0;
+
+  /** How many changes are still saving. */
+  function savingCount() { return outbox.length + (sending ? 1 : 0); }
+  /** An id for a row that's on screen but not saved yet. Rows with pending: true can't be tapped. */
+  function tmpId() { tmpCount++; return 'tmp-' + tmpCount; }
+
+  /** Rebuilds what's on screen: the web app's last data plus every change not saved yet. */
+  function relayer() {
+    if (!state.server) { state.data = null; return; }
+    const d = JSON.parse(JSON.stringify(state.server));
+    savedNoData.concat(sending ? [sending] : [], outbox).forEach(job => {
+      if (job.apply) { try { job.apply(d); } catch (e) { /* the web app's data will show it */ } }
+    });
+    state.data = d;
   }
 
-  /** Checks something off (or back on) right away, then saves it. Goes back if saving fails. */
-  async function toggle(tab, row) {
-    const before = row.done;
-    row.done = !before;
-    render();
-    try {
-      const j = await api({ action: 'toggle', tab: tab, id: row.id, done: row.done });
-      if (!j || !j.ok) throw new Error((j && j.error) || 'That didn\'t save.');
-    } catch (e) {
-      row.done = before;
+  /**
+   * Makes a change. apply(data) shows it on screen right away (it can be left out).
+   * Returns a promise of the web app's answer once it's saved, or null if it didn't save
+   * (a message is shown). opts.failed(answer) runs if it didn't save, to put a form back.
+   */
+  function change(body, apply, opts) {
+    changeCount++;
+    return new Promise(resolve => {
+      const job = { body: body, apply: apply, opts: opts || {}, resolve: resolve };
+      if (apply && state.data) { try { apply(state.data); } catch (e) { /* the web app's data will show it */ } }
+      outbox.push(job);
+      paintTop();
       render();
-      toast(e.message && e.message !== 'Failed to fetch' ? e.message : 'No connection. Try again when you have signal.', { bad: true });
+      sendNext();
+    });
+  }
+
+  /** Sends the oldest waiting change, then the next, until none are left. */
+  async function sendNext() {
+    if (sending || !outbox.length) return;
+    const job = sending = outbox.shift();
+    paintTop();
+    let j = null, offline = false;
+    try {
+      // Only the last change waiting asks for fresh data back; the ones before it don't need it.
+      j = await api(Object.assign({}, job.body, { fresh: outbox.length === 0 }));
+    } catch (e) {
+      offline = true;
     }
+    sending = null;
+    if (j && j.ok) {
+      if (j.data) { savedNoData = []; setData(j.data); }
+      else savedNoData.push(job);
+    } else {
+      if (offline) state.offline = true;
+      if (notAllowed(j)) state.problem = NOT_ALLOWED_TEXT;
+      toast(offline ? 'No connection, so that didn\'t save. Try again when you have signal.' : ((j && j.error) || 'That didn\'t save. Try again.'), { bad: true });
+      if (job.opts.failed) job.opts.failed(j);
+    }
+    relayer();
+    paintTop();
+    render();
+    job.resolve(j && j.ok ? j : null);
+    if (outbox.length) sendNext();
+    else if (savedNoData.length) load();   // the last change didn't save, so ask for fresh data
+  }
+
+  // Small helpers the "apply" functions use. They work on the copy they're given.
+  const LIST_KEY = { Shopping: 'shopping', Todo: 'todo', Notes: 'notes' };
+  /** Every row of a tab: shopping, to-do, notes, or all the kids' tasks. */
+  function rowsOf(d, tab) {
+    if (tab === 'Daily') return (d.kids || []).reduce((all, k) => all.concat(k.tasks || []), []);
+    return d[LIST_KEY[tab]] || [];
+  }
+  function findRow(d, tab, id) { return rowsOf(d, tab).find(r => r.id === id); }
+  function dropRows(d, tab, ids) {
+    const gone = r => ids.indexOf(r.id) !== -1;
+    if (tab === 'Daily') (d.kids || []).forEach(k => { k.tasks = (k.tasks || []).filter(t => !gone(t)); });
+    else d[LIST_KEY[tab]] = (d[LIST_KEY[tab]] || []).filter(r => !gone(r));
+  }
+  function sameText(a, b) { return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase(); }
+
+  /** Shows an add_many on screen: what the web app will add (it skips ones already there). */
+  function addLocal(d, body) {
+    if (body.tab === 'Daily') {
+      const date = body.date === 'today' ? d.today : body.date === 'tomorrow' ? addDays(d.today, 1) : body.date;
+      (body.kids || [body.kid]).forEach(name => {
+        const k = (d.kids || []).find(x => x.name === name);
+        if (!k) return;
+        k.tasks = k.tasks || [];
+        body.items.forEach(task => {
+          if (k.tasks.some(t => t.date === date && sameText(t.task, task))) return;
+          k.tasks.push({ id: tmpId(), date: date, task: task, icon: body.icon || '⭐', source: 'manual', carried: 0, done: false,
+            minutes: Number(body.minutes) || 0, at: body.at || '', pending: true });
+        });
+        k.tasks.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+      });
+      return;
+    }
+    const key = LIST_KEY[body.tab];
+    d[key] = d[key] || [];
+    body.items.forEach(item => {
+      if (d[key].some(r => !r.done && sameText(r.item, item))) return;
+      d[key].push({ id: tmpId(), item: item, category: body.category || '', 'for': body['for'] || '', added_by: body.added_by || '', done: false, pending: true });
+    });
+  }
+
+  /** Checks something off (or back on). It shows at once; if it doesn't save, it goes back. */
+  function toggle(tab, row) {
+    const id = row.id, done = !row.done;
+    return change({ action: 'toggle', tab: tab, id: id, done: done }, d => { const r = findRow(d, tab, id); if (r) r.done = done; });
   }
 
 
@@ -394,8 +495,9 @@
     } else {
       const screens = { add: addScreen, cal: calScreen, lists: listsScreen, kids: kidsScreen, stats: statsScreen, music: musicScreen };
       parts.push.apply(parts, screens[state.tab]());
+      parts.push(selectBar());
     }
-    main.replaceChildren.apply(main, parts);
+    main.replaceChildren.apply(main, parts.filter(Boolean));
   }
   // When you leave a text box, catch up on any redraw that waited. If you left it by tapping
   // a button, that button's own action redraws, so nothing gets swapped out under your finger.
@@ -408,13 +510,11 @@
     $('who').textContent = state.setup && state.setup.w ? state.setup.w : '';
     $('who').classList.toggle('hidden', !(state.setup && state.setup.w));
     const st = $('status');
-    st.classList.toggle('hidden', !state.offline);
-    st.classList.toggle('off', state.offline);
-    st.textContent = state.offline ? 'Offline' + (state.lastOk ? ' · ' + clock(state.lastOk) : '') : '';
-    $('refresh').classList.toggle('spin', state.loading);
-  }
-  function paintBusy() {
-    document.querySelectorAll('[data-busy]').forEach(b => { b.disabled = state.busy; });
+    const saving = savingCount() > 0;
+    st.classList.toggle('hidden', !state.offline && !saving);
+    st.classList.toggle('off', state.offline && !saving);
+    st.textContent = saving ? 'Saving…' : state.offline ? 'Offline' + (state.lastOk ? ' · ' + clock(state.lastOk) : '') : '';
+    $('refresh').classList.toggle('spin', state.loading || saving);
   }
 
   function paintNav() {
@@ -427,6 +527,7 @@
 
   function goTab(id) {
     state.tab = id;
+    state.select = null;
     saveLocal(STORE.tab, id);
     render();
     window.scrollTo(0, 0);
@@ -493,7 +594,9 @@
       h('section', { class: 'card' }, [
         h('h2', {}, ['For the kids', whenSwitch('addWhen')]),
         h('div', { class: 'grid' }, (d.kids || []).map(k =>
-          choice(k.name, kidColor(k), () => addItems('Daily', { kid: k.name, date: state.addWhen }, k.name + '\'s list for ' + state.addWhen)))),
+          choice(k.name, kidColor(k), () => addItems('Daily', { kid: k.name, date: state.addWhen }, k.name + '\'s list for ' + state.addWhen)))
+          .concat((d.kids || []).length > 1 ? [choice((d.kids.length === 2 ? 'Both kids' : 'All the kids'), familyColor(),
+            () => addItems('Daily', { kids: d.kids.map(k => k.name), date: state.addWhen }, andList(d.kids.map(k => k.name)) + '\'s lists for ' + state.addWhen))] : [])),
         h('p', { class: 'lead', text: who ? 'Shopping and to-dos say "added by ' + who + '".' : '' })
       ])
       ])
@@ -504,7 +607,7 @@
 
   /** A plain button with a small color dot, used on the Add tab. */
   function choice(label, color, onclick, cap) {
-    return h('button', { class: 'choice' + (cap ? ' cap' : ''), style: colorVars(color), 'data-busy': '', disabled: state.busy, onclick: onclick },
+    return h('button', { class: 'choice' + (cap ? ' cap' : ''), style: colorVars(color), onclick: onclick },
       [h('span', { class: 'dot' }), label]);
   }
 
@@ -530,30 +633,40 @@
     })));
   }
 
-  /** Shopping, to-do or kid tasks from the Add tab's text box. Several at once is fine. */
-  async function addItems(tab, extra, where) {
+  /** ['A', 'B'] -> "A and B"; ['A', 'B', 'C'] -> "A, B and C" */
+  function andList(names) { return names.length < 2 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1]; }
+
+  /**
+   * Shopping, to-do or kid tasks from the Add tab's text box. Several at once is fine.
+   * The text box empties at once and the items show on their lists; if they don't save, the text comes back.
+   */
+  function addItems(tab, extra, where) {
     const items = splitItems(state.text, tab !== 'Daily');
     if (!items.length) { toast('Type something first.'); focusText(); return; }
     if (items.length > MAX_BULK) { toast('That\'s more than ' + MAX_BULK + ' at once. Add them in two goes.', { bad: true }); return; }
+    const typed = state.text;
     const body = Object.assign({ action: 'add_many', tab: tab, items: items, added_by: state.setup.w }, extra);
-    const j = await change(body);
-    if (!j) return;
     state.text = '';
-    render();
-    const skipped = j.skipped || [];
-    let msg = j.added ? 'Added ' + (j.added === 1 ? '"' + items.filter(i => skipped.indexOf(i) === -1)[0] + '"' : j.added + ' items') + ' to ' + where + '.' : '';
-    if (skipped.length) msg += ' ' + (skipped.length === 1 ? '"' + skipped[0] + '" was' : skipped.length + ' were') + ' already there.';
-    toast(msg.trim(), j.added ? { action: 'Undo', fn: () => change({ action: 'remove_many', tab: tab, ids: j.ids }).then(r => r && toast('Taken back off.')) } : {});
+    toast('Adding ' + (items.length === 1 ? '"' + items[0] + '"' : items.length + ' items') + ' to ' + where + '…');
+    change(body, d => addLocal(d, body), { failed: () => { if (!state.text) { state.text = typed; render(); } } }).then(j => {
+      if (!j) return;
+      const skipped = j.skipped || [];
+      let msg = j.added ? 'Added ' + (j.added === 1 && items.length === 1 ? '"' + items[0] + '"' : plural(j.added, tab === 'Daily' ? 'task' : 'item')) + ' to ' + where + '.' : '';
+      if (skipped.length) msg += ' ' + (skipped.length === 1 ? '"' + skipped[0] + '" was' : skipped.length + ' were') + ' already there.';
+      toast(msg.trim(), j.added ? { action: 'Undo', fn: () => change({ action: 'remove_many', tab: tab, ids: j.ids }, d => dropRows(d, tab, j.ids)).then(r => r && toast('Taken back off.')) } : {});
+    });
   }
 
-  async function addNote() {
+  function addNote() {
     const text = String(state.text || '').trim();
     if (!text) { toast('Type the note first.'); focusText(); return; }
-    const j = await change({ action: 'add', tab: 'Notes', text: text, color: state.noteColor });
-    if (!j) return;
+    const color = state.noteColor;
     state.text = '';
-    render();
-    toast('Note added.', { action: 'Undo', fn: () => change({ action: 'remove_many', tab: 'Notes', ids: [j.row.id] }) });
+    change({ action: 'add', tab: 'Notes', text: text, color: color },
+      d => { d.notes = (d.notes || []).concat([{ id: tmpId(), text: text, color: color, pending: true }]); },
+      { failed: () => { if (!state.text) { state.text = text; render(); } } }).then(j => {
+      if (j) toast('Note added.', { action: 'Undo', fn: () => change({ action: 'remove_many', tab: 'Notes', ids: [j.row.id] }, d => dropRows(d, 'Notes', [j.row.id])) });
+    });
   }
 
   function focusText() { const t = $('text'); if (t) t.focus(); }
@@ -582,6 +695,72 @@
     render();
   }
 
+  // ----- Picking several rows to remove (Lists and Kids tabs) -----
+  // "Select" at the top of a list turns its rows into tick boxes. The bar at the bottom
+  // says how many are picked and removes them all in one go, after asking.
+
+  function selecting(tab) { return !!state.select && state.select.tab === tab; }
+  function startSelect(tab) { state.select = { tab: tab, ids: [] }; render(); }
+  function endSelect() { state.select = null; render(); }
+  function flipPick(id) {
+    const ids = state.select.ids, i = ids.indexOf(id);
+    if (i === -1) ids.push(id); else ids.splice(i, 1);
+    render();
+  }
+
+  /** "Select" for the top of a list, or "Select all" / "Select none" while picking. rows: what it can pick. */
+  function selectTools(tab, rows, what) {
+    const can = rows.filter(r => !r.pending);
+    if (!can.length) return null;
+    if (!selecting(tab)) {
+      return h('div', { class: 'listtools' }, [h('button', { class: 'linkish', text: 'Select', 'aria-label': 'Select ' + what + ' to remove', onclick: () => startSelect(tab) })]);
+    }
+    const all = can.every(r => state.select.ids.indexOf(r.id) !== -1);
+    return h('div', { class: 'listtools' }, [
+      h('span', { class: 'muted', text: 'Tap the ones to remove' }),
+      h('button', { class: 'linkish', text: all ? 'Select none' : 'Select all', onclick: () => { state.select.ids = all ? [] : can.map(r => r.id); render(); } })
+    ]);
+  }
+
+  /** A row while picking: the whole row is one big tick box. */
+  function pickRow(r, color, children, name) {
+    const on = state.select.ids.indexOf(r.id) !== -1;
+    const flip = () => { if (!r.pending) flipPick(r.id); };
+    return h('div', {
+      class: 'row pick' + (on ? ' on' : '') + (r.done ? ' done' : '') + (r.pending ? ' saving' : ''), style: colorVars(color),
+      role: 'checkbox', 'aria-checked': String(on), 'aria-disabled': r.pending ? 'true' : null, 'aria-label': name, tabindex: '0',
+      onclick: flip, onkeydown: e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flip(); } }
+    }, [h('span', { class: 'tick' }, [h('span', { class: 'box' }, [icon('check')])])].concat(children));
+  }
+
+  /** The bar at the bottom of the screen while picking. */
+  function selectBar() {
+    const s = state.select;
+    if (!s || !state.data) return null;
+    const there = rowsOf(state.data, s.tab).map(r => r.id);
+    s.ids = s.ids.filter(id => there.indexOf(id) !== -1);   // something the other phone removed drops out
+    const n = s.ids.length;
+    return h('div', { class: 'selbar', role: 'region', 'aria-label': 'Remove several' }, [
+      h('span', { class: 'seltext', text: n ? n + ' picked' : 'Pick what to remove' }),
+      h('button', { class: 'soft-btn', text: 'Cancel', onclick: endSelect }),
+      h('button', { class: 'main-btn danger', text: n ? 'Remove ' + n : 'Remove', disabled: !n, onclick: removePicked })
+    ]);
+  }
+
+  function removePicked() {
+    const s = state.select;
+    if (!s || !s.ids.length) return;
+    const tab = s.tab, ids = s.ids.slice();
+    const noun = { Notes: 'note', Daily: 'task', Todo: 'to-do', Shopping: 'item' }[tab];
+    ask('Remove ' + plural(ids.length, noun) + (tab === 'Daily' ? ' from ' + state.kid + '\'s list' : '') + '?',
+      tab === 'Daily' ? 'Routines come back on their next day. To stop one for good, use Routines.' : 'They come off the board too.',
+      'Remove', () => {
+        state.select = null;
+        change({ action: 'remove_many', tab: tab, ids: ids }, d => dropRows(d, tab, ids))
+          .then(j => { if (j) toast('Removed ' + plural(j.removed, noun) + '.'); });
+      }, true);
+  }
+
   // ----- Lists tab -----
 
   function listsScreen() {
@@ -593,7 +772,7 @@
     };
     const tabs = h('div', { class: 'seg full', role: 'group', 'aria-label': 'Which list' }, [['shopping', 'Shopping'], ['todo', 'To-do'], ['notes', 'Notes']].map(x => h('button', {
       'aria-pressed': String(state.listTab === x[0]), text: x[1] + (counts[x[0]] ? ' ' + counts[x[0]] : ''),
-      onclick: () => { state.listTab = x[0]; render(); }
+      onclick: () => { state.listTab = x[0]; state.select = null; render(); }
     })));
     if (isWide()) {
       const card = (title, n, body) => h('section', { class: 'card' }, [h('h2', {}, [title, h('span', { class: 'sub', text: n ? n + ' left' : '' })])].concat(body));
@@ -614,7 +793,7 @@
     const groups = {};
     rows.forEach(r => { const c = String(r.category || '').toLowerCase() || 'other'; (groups[c] = groups[c] || []).push(r); });
     const names = Object.keys(groups).sort((a, b) => rank(order, a) - rank(order, b));
-    const out = [];
+    const out = [selectTools('Shopping', rows, 'shopping items')];
     names.forEach(c => {
       const look = CATEGORY_LOOK[c] || CATEGORY_LOOK.other;
       out.push(h('div', { class: 'group cap', style: colorVars(look[0]) }, [h('span', { class: 'dot' }), c]));
@@ -638,7 +817,7 @@
     const either = { name: '', label: 'Shared', color: TODO_COLOR, rows: [] };
     rows.forEach(r => { (groups.find(g => g.name === todoFor(r)) || either).rows.push(r); });
     if (either.rows.length || !groups.length) groups.push(either);
-    const out = [];
+    const out = [selectTools('Todo', rows, 'to-dos')];
     groups.forEach(g => {
       const left = g.rows.filter(r => !r.done).length;
       out.push(h('div', { class: 'group', style: colorVars(g.color) }, [h('span', { class: 'dot' }), g.label, h('span', { class: 'gcount', text: left ? left + ' to do' : '' })]));
@@ -654,16 +833,19 @@
     if (tab === 'Todo') {
       if (r.added_by && r.added_by !== todoFor(r)) meta.push(h('span', { text: 'Added by ' + r.added_by }));
       const next = nextTodoFor(r);
-      if (next !== null) meta.push(h('button', {
-        class: 'give', 'aria-label': next ? 'Give "' + r.item + '" to ' + next : 'Make "' + r.item + '" shared', onclick: () => assignTodo(r, next)
+      if (next !== null && !selecting(tab)) meta.push(h('button', {
+        class: 'give', disabled: !!r.pending, 'aria-label': next ? 'Give "' + r.item + '" to ' + next : 'Make "' + r.item + '" shared', onclick: () => assignTodo(r, next)
       }, [icon('swap'), next ? 'Give to ' + next : 'Make shared']));
     } else if (r.added_by) {
       meta.push(h('span', { text: r.added_by }));
     }
-    return h('div', { class: 'row' + (r.done ? ' done' : ''), style: colorVars(color) }, [
-      h('button', { class: 'tick', 'aria-label': (r.done ? 'Uncheck ' : 'Check off ') + r.item, onclick: () => toggle(tab, r) }, [h('span', { class: 'box' }, [icon('check')])]),
-      h('div', { class: 'label' }, [h('span', { class: 'text', text: r.item }), meta.length ? h('div', { class: 'meta' }, meta) : null]),
-      h('button', { class: 'x', 'aria-label': 'Remove ' + r.item, onclick: () => removeItem(tab, r) }, [icon('x')])
+    if (r.pending) meta.push(h('span', { text: 'Saving…' }));
+    const label = h('div', { class: 'label' }, [h('span', { class: 'text', text: r.item }), meta.length ? h('div', { class: 'meta' }, meta) : null]);
+    if (selecting(tab)) return pickRow(r, color, [label], r.item);
+    return h('div', { class: 'row' + (r.done ? ' done' : '') + (r.pending ? ' saving' : ''), style: colorVars(color) }, [
+      h('button', { class: 'tick', disabled: !!r.pending, 'aria-label': (r.done ? 'Uncheck ' : 'Check off ') + r.item, onclick: () => toggle(tab, r) }, [h('span', { class: 'box' }, [icon('check')])]),
+      label,
+      h('button', { class: 'x', disabled: !!r.pending, 'aria-label': 'Remove ' + r.item, onclick: () => removeItem(tab, r) }, [icon('x')])
     ]);
   }
 
@@ -674,40 +856,50 @@
     return order[(order.indexOf(todoFor(r)) + 1) % order.length];
   }
 
-  async function assignTodo(r, forWho) {
-    const before = todoFor(r);
-    const j = await change({ action: 'todo_assign', id: r.id, 'for': forWho });
-    if (!j) return;
-    toast('"' + r.item + '" is ' + (forWho ? forWho + '\'s now.' : 'shared now.'),
-      { action: 'Undo', fn: () => change({ action: 'todo_assign', id: r.id, 'for': before }) });
+  function assignTodo(r, forWho) {
+    const before = todoFor(r), id = r.id;
+    const give = who => d => { const row = findRow(d, 'Todo', id); if (row) row['for'] = who; };
+    change({ action: 'todo_assign', id: id, 'for': forWho }, give(forWho)).then(j => {
+      if (j) toast('"' + r.item + '" is ' + (forWho ? forWho + '\'s now.' : 'shared now.'),
+        { action: 'Undo', fn: () => change({ action: 'todo_assign', id: id, 'for': before }, give(before)) });
+    });
   }
 
-  async function removeItem(tab, r) {
-    const j = await change({ action: 'remove_many', tab: tab, ids: [r.id] });
-    if (!j) return;
-    toast('Removed "' + r.item + '".', { action: 'Undo', fn: () => change(tab === 'Shopping'
-      ? { action: 'add_many', tab: tab, items: [r.item], category: r.category, added_by: r.added_by }
-      : { action: 'add_many', tab: tab, items: [r.item], added_by: r.added_by, 'for': todoFor(r) }) });
+  function removeItem(tab, r) {
+    change({ action: 'remove_many', tab: tab, ids: [r.id] }, d => dropRows(d, tab, [r.id])).then(j => {
+      if (!j) return;
+      const back = tab === 'Shopping'
+        ? { action: 'add_many', tab: tab, items: [r.item], category: r.category, added_by: r.added_by }
+        : { action: 'add_many', tab: tab, items: [r.item], added_by: r.added_by, 'for': todoFor(r) };
+      toast('Removed "' + r.item + '".', { action: 'Undo', fn: () => change(back, d => addLocal(d, back)) });
+    });
   }
 
   function clearButton(tab, rows) {
     const n = rows.filter(r => r.done).length;
-    if (!n) return null;
+    if (!n || selecting(tab)) return null;
     return h('button', { class: 'dashed', text: 'Clear ' + plural(n, 'checked item'), onclick: () => ask(
-      'Clear ' + plural(n, 'checked item') + '?', 'They come off the board too.', 'Clear', () => change({ action: 'clear_done', tab: tab }), true) });
+      'Clear ' + plural(n, 'checked item') + '?', 'They come off the board too.', 'Clear',
+      () => change({ action: 'clear_done', tab: tab }, d => { d[LIST_KEY[tab]] = (d[LIST_KEY[tab]] || []).filter(r => !r.done); }), true) });
   }
 
   function notesList() {
     const rows = state.data.notes || [];
     if (!rows.length) return [h('div', { class: 'empty', text: 'No notes on the board.' })];
-    return rows.map(r => h('div', { class: 'row' }, [
-      h('span', { class: 'swatch', style: 'background:' + (NOTE_LOOK[String(r.color).toLowerCase()] || NOTE_LOOK.yellow) }),
-      h('div', { class: 'label' }, [h('span', { text: r.text })]),
-      h('button', { class: 'x', 'aria-label': 'Remove note', onclick: async () => {
-        const j = await change({ action: 'remove_many', tab: 'Notes', ids: [r.id] });
-        if (j) toast('Note removed.', { action: 'Undo', fn: () => change({ action: 'add', tab: 'Notes', text: r.text, color: r.color }) });
-      } }, [icon('x')])
-    ]));
+    return [selectTools('Notes', rows, 'notes')].concat(rows.map(r => {
+      const swatch = h('span', { class: 'swatch', style: 'background:' + (NOTE_LOOK[String(r.color).toLowerCase()] || NOTE_LOOK.yellow) });
+      const label = h('div', { class: 'label' }, [h('span', { text: r.text }), r.pending ? h('div', { class: 'meta', text: 'Saving…' }) : null]);
+      if (selecting('Notes')) return pickRow(r, '#8D6CFF', [swatch, label], r.text);
+      return h('div', { class: 'row' + (r.pending ? ' saving' : '') }, [
+        swatch, label,
+        h('button', { class: 'x', disabled: !!r.pending, 'aria-label': 'Remove note', onclick: () => {
+          change({ action: 'remove_many', tab: 'Notes', ids: [r.id] }, d => dropRows(d, 'Notes', [r.id])).then(j => {
+            if (j) toast('Note removed.', { action: 'Undo', fn: () => change({ action: 'add', tab: 'Notes', text: r.text, color: r.color },
+              d => { d.notes = (d.notes || []).concat([{ id: tmpId(), text: r.text, color: r.color, pending: true }]); }) });
+          });
+        } }, [icon('x')])
+      ]);
+    }));
   }
 
   // ----- Calendar tab -----
@@ -742,7 +934,7 @@
       } }, [h('span', { class: 'dname', text: k === now.date ? 'Today' : DAYNAMES[keyDate(k).getUTCDay()] }), h('span', { class: 'dnum', text: String(keyDate(k).getUTCDate()) }), h('span', { class: 'dcount', text: n ? String(n) : '' })]);
     }));
 
-    const parts = [chips];
+    const parts = [chips, h('button', { class: 'dashed newev', onclick: () => eventForm({ date: now.date }) }, [icon('plus'), 'New event'])];
     if (d.calendar_note) parts.push(h('div', { class: 'card problem' }, [h('b', { text: d.calendar_note })]));
     parts.push(h('div', { class: 'wide-grid cal' }, days.map(k => dayCard(k, d, now))));
     return parts;
@@ -766,6 +958,7 @@
     const dinner = d.dinners && d.dinners[k];
     return h('section', { class: 'card day', id: 'day-' + k }, [
       h('h2', {}, [dayTitle(k, now), h('span', { class: 'sub', text: k === now.date || k === addDays(now.date, 1) ? longDate(k) : MONTHS[keyDate(k).getUTCMonth()] + ' ' + keyDate(k).getUTCDate() }),
+        h('button', { class: 'daylink', 'aria-label': 'Add an event on ' + longDate(k), text: '+ Add', onclick: () => eventForm({ date: k }) }),
         h('a', { class: 'daylink', href: dayLink, target: '_blank', rel: 'noopener', 'aria-label': 'Open ' + longDate(k) + ' in Google Calendar', text: 'Open' })]),
       dinner ? h('div', { class: 'dinner' }, [h('span', { class: 'tag' }, ['Dinner']), h('span', { text: dinner })]) : null,
       list.length ? h('div', { class: 'evs' }, list.map(x => eventRow(x.e, k, x.whole, now))) : h('div', { class: 'empty small', text: 'Nothing planned.' })
@@ -788,13 +981,108 @@
       h('span', { class: 'evtime' }, when),
       h('span', { class: 'evbody' }, [
         h('span', { class: 'evtitle' }, who.map(n => h('span', { class: 'evwho', style: colorVars(personColor(n)) }, [h('span', { class: 'dot' }), n])).concat([h('span', { text: e.title || '(no title)' })])),
-        e.location ? h('span', { class: 'evplace' }, [icon('pin'), h('span', { text: e.location })]) : null
+        e.location ? h('span', { class: 'evplace' }, [icon('pin'), h('span', { text: e.location })]) : null,
+        e.pending ? h('span', { class: 'evplace', text: 'Saving…' }) : null
       ])
     ];
     const label = (who.length ? who.join(' and ') + ': ' : '') + (e.title || 'event') + ', ' + (whole ? 'all day' : hm12(startHM) + ' to ' + hm12(endHM)) + (e.location ? ', at ' + e.location : '');
     return CAL_LINK.test(String(e.link || ''))
       ? h('a', { class: 'ev' + (past ? ' past' : ''), href: e.link, target: '_blank', rel: 'noopener', 'aria-label': label + '. Opens in Google Calendar.' }, body)
-      : h('div', { class: 'ev' + (past ? ' past' : ''), 'aria-label': label }, body);
+      : h('div', { class: 'ev' + (past ? ' past' : '') + (e.pending ? ' saving' : ''), 'aria-label': label }, body);
+  }
+
+  /**
+   * The "New event" form, in a panel over the calendar. It puts the event on the Family Board
+   * calendar, so it shows on the board and in Google Calendar too. To change or delete an
+   * event, tap it: it opens in Google Calendar.
+   * f: what to start with, like { date: '2026-12-20' }. If saving fails, the form comes back as it was.
+   */
+  function eventForm(f, problem) {
+    const d = state.data;
+    if (!d) return;
+    f = Object.assign({ title: '', who: [], date: d.today, allDay: false, start: '', end: '', location: '' }, f);
+    const lastDay = addDays(d.today, 366);
+    const names = people().filter(p => p.kind !== 'family').map(p => p.name);
+    const sheet = $('sheet');
+    const close = () => { sheet.classList.add('hidden'); sheet.replaceChildren(); document.removeEventListener('keydown', onKey); };
+    const onKey = e => { if (e.key === 'Escape') close(); };
+    let error = problem || '';
+
+    function draw(focusId) {
+      const whoChip = (label, color, pressed, onclick) => h('button', { class: 'chip text who', style: colorVars(color), 'aria-pressed': String(pressed), onclick: onclick },
+        [h('span', { class: 'dot' }), label]);
+      const chips = names.map(n => whoChip(n, personColor(n), f.who.indexOf(n) !== -1, () => {
+        const i = f.who.indexOf(n);
+        if (i === -1) f.who.push(n); else f.who.splice(i, 1);
+        draw();
+      })).concat([whoChip('Family', familyColor(), !f.who.length, () => { f.who = []; draw(); })]);
+      sheet.replaceChildren(h('div', { class: 'panel form', onclick: e => e.stopPropagation() }, [
+        h('h3', { text: 'New event' }),
+        error ? h('p', { class: 'formerr', role: 'alert', text: error }) : null,
+        h('input', { type: 'text', id: 'evTitle', maxlength: '80', placeholder: 'What is it? Like "Soccer practice"', 'aria-label': 'What the event is', value: f.title,
+          oninput: e => { f.title = e.target.value; } }),
+        h('div', { class: 'flabel top', text: 'Who' }),
+        h('div', { class: 'chips', role: 'group', 'aria-label': 'Who it\'s for' }, chips),
+        h('div', { class: 'timing' }, [
+          h('label', { class: 'field' }, [h('span', { class: 'flabel', text: 'Day' }),
+            h('input', { type: 'date', id: 'evDate', value: f.date, min: d.today, max: lastDay, oninput: e => { f.date = e.target.value; } })]),
+          h('label', { class: 'check-line low' }, [
+            h('input', { type: 'checkbox', checked: f.allDay, onchange: e => { f.allDay = e.target.checked; draw(); } }), 'All day'])
+        ]),
+        f.allDay ? null : h('div', { class: 'timing' }, [
+          h('label', { class: 'field' }, [h('span', { class: 'flabel', text: 'Starts' }),
+            h('input', { type: 'time', id: 'evStart', value: f.start, oninput: e => { f.start = e.target.value; } })]),
+          h('label', { class: 'field' }, [h('span', { class: 'flabel', text: 'Ends (blank = 1 hour)' }),
+            h('input', { type: 'time', id: 'evEnd', value: f.end, oninput: e => { f.end = e.target.value; } })])
+        ]),
+        h('input', { type: 'text', class: 'gap', maxlength: '80', placeholder: 'Where (you can leave it blank)', 'aria-label': 'Where', value: f.location,
+          oninput: e => { f.location = e.target.value; } }),
+        h('div', { class: 'acts' }, [
+          h('button', { class: 'soft-btn', text: 'Cancel', onclick: close }),
+          h('button', { class: 'main-btn', text: 'Add event', onclick: save })
+        ])
+      ]));
+      const el = $(focusId || '');
+      if (el) el.focus();
+    }
+
+    function save() {
+      const title = f.title.replace(/\s+/g, ' ').trim();
+      const why = !title ? ['Type what the event is first.', 'evTitle']
+        : !/^\d{4}-\d{2}-\d{2}$/.test(f.date) || f.date < d.today || f.date > lastDay ? ['Pick a day from today to a year from now.', 'evDate']
+        : !f.allDay && !f.start ? ['Pick a start time, or tick All day.', 'evStart']
+        : !f.allDay && f.end && f.end <= f.start ? ['The end time has to be after the start time.', 'evEnd']
+        : null;
+      if (why) { error = why[0]; draw(why[1]); return; }
+      close();
+      const body = { action: 'event_add', title: title, who: f.who.slice(), date: f.date, all_day: f.allDay,
+        start: f.allDay ? '' : f.start, end: f.allDay ? '' : f.end, location: f.location.replace(/\s+/g, ' ').trim() };
+      toast('Adding "' + title + '" to the calendar…');
+      change(body, data => addEventLocal(data, body, names), {
+        failed: j => eventForm(f, (j && j.error) || 'No connection, so it didn\'t save. Try again when you have signal.')
+      }).then(j => { if (j) toast('"' + title + '" is on the calendar for ' + dayLabel(body.date) + '.'); });
+    }
+
+    sheet.onclick = close;
+    sheet.classList.remove('hidden');
+    document.addEventListener('keydown', onKey);
+    draw(problem ? null : 'evTitle');
+  }
+
+  /** Shows a new event on the calendar while it saves. Everyone picked is the same as Family. */
+  function addEventLocal(d, body, names) {
+    if (!Array.isArray(d.events)) return;
+    const who = body.who.length === names.length ? [] : body.who.slice();
+    let endDate = body.date, end = body.end;
+    if (!body.all_day && !end) {
+      const p = body.start.split(':').map(Number);
+      const mins = p[0] * 60 + p[1] + 60;
+      if (mins >= 24 * 60) endDate = addDays(body.date, 1);
+      end = String(Math.floor(mins / 60) % 24).padStart(2, '0') + ':' + String(mins % 60).padStart(2, '0');
+    }
+    d.events.push({ id: tmpId(), title: body.title, who: who, all_day: body.all_day,
+      start: body.all_day ? '' : body.date + 'T' + body.start, end: body.all_day ? '' : endDate + 'T' + end,
+      start_date: body.date, end_date: endDate, location: body.location, pending: true });
   }
 
   // ----- Kids tab -----
@@ -811,27 +1099,53 @@
 
     const picker = h('div', { class: 'kids', role: 'group', 'aria-label': 'Which kid' }, d.kids.map(k => h('button', {
       class: 'kidbtn', style: colorVars(kidColor(k)), 'aria-pressed': String(k.name === kid.name),
-      onclick: () => { state.kid = k.name; saveLocal(STORE.kid, k.name); state.routine.open = false; state.routineEdit = null; render(); }
+      onclick: () => {
+        state.kid = k.name; saveLocal(STORE.kid, k.name);
+        state.routine.open = false; state.routine.also = {}; state.routineEdit = null; state.kidAlso = {}; state.select = null;
+        render();
+      }
     }, [h('span', { class: 'dot' }), k.name])));
+
+    // The nightly job builds each day's lists at 3 AM. If it didn't run, the board or this app
+    // built them later in the morning instead (Nightly.gs), and this says so.
+    const by = d.today_built_by;
+    const builtNote = by === 'board' || by === 'app' ? h('div', { class: 'card warn' }, [
+      h('b', { text: 'The 3 AM job didn\'t run last night.' }),
+      h('p', { text: 'The ' + (by === 'board' ? 'board' : 'app') + ' built today\'s lists instead, so the routines are all there. ' +
+        'To fix the 3 AM job, open Apps Script, pick setupNightlyTrigger and click Run.' })
+    ]) : null;
 
     const todayCard = h('section', { class: 'card', style: colorVars(c) }, [
       h('h2', {}, ['Today', h('span', { class: 'sub', text: todays.length ? done + ' of ' + todays.length + ' done' : '' })]),
-      todays.length ? h('div', { class: 'progress' }, [h('i', { style: 'width:' + Math.round(done / todays.length * 100) + '%' })]) : null
+      todays.length ? h('div', { class: 'progress' }, [h('i', { style: 'width:' + Math.round(done / todays.length * 100) + '%' })]) : null,
+      selectTools('Daily', todays.concat(later), kid.name + '\'s tasks')
     ].concat(todays.length ? todays.map(t => taskRow(kid, t, c)) : [h('div', { class: 'empty', text: 'Nothing on ' + kid.name + '\'s list today.' })]));
 
     const laterCard = later.length ? h('section', { class: 'card', style: colorVars(c) }, [h('h2', {}, ['Coming up'])].concat(groupByDate(later).map(g =>
       [h('div', { class: 'group', text: dayLabel(g.date) })].concat(g.rows.map(t => taskRow(kid, t, c)))).reduce((a, b) => a.concat(b), []))) : null;
 
+    const taskKids = [kid.name].concat(otherKids(kid).filter(k => state.kidAlso[k.name]).map(k => k.name));
     const addCard = h('section', { class: 'card', style: colorVars(c) }, [
       h('h2', {}, ['Add tasks', whenSwitch('kidWhen')]),
-      h('textarea', { id: 'kidText', rows: '3', placeholder: 'One task per line', 'aria-label': 'Tasks for ' + kid.name, value: state.kidText,
+      h('textarea', { id: 'kidText', rows: '3', placeholder: 'One task per line', 'aria-label': 'Tasks for ' + andList(taskKids), value: state.kidText,
         oninput: e => { state.kidText = e.target.value; grow(e.target); } }),
       iconChips('kidIcon'),
-      timingFields(state.kidTiming),
-      h('button', { class: 'main-btn wide', 'data-busy': '', disabled: state.busy, text: 'Add to ' + kid.name + '\'s list', onclick: () => addKidTasks(kid) })
-    ]);
+      timingFields(state.kidTiming)
+    ].concat(alsoBoxes(kid, state.kidAlso), [
+      h('button', { class: 'main-btn wide', text: 'Add to ' + andList(taskKids) + '\'s ' + (taskKids.length > 1 ? 'lists' : 'list'), onclick: () => addKidTasks(kid, taskKids) })
+    ]));
 
-    return [picker, h('div', { class: 'cols two' }, [h('div', {}, [todayCard, laterCard]), h('div', {}, [addCard, routinesCard(kid, c)])])];
+    return [picker, builtNote, h('div', { class: 'cols two' }, [h('div', {}, [todayCard, laterCard]), h('div', {}, [addCard, routinesCard(kid, c)])])];
+  }
+
+  function otherKids(kid) { return (state.data.kids || []).filter(k => k.name !== kid.name); }
+
+  /** "<name> too" tick boxes, so one add goes on more than one kid's list. picked: { <name>: true } */
+  function alsoBoxes(kid, picked) {
+    return otherKids(kid).map(k => h('label', { class: 'check-line' }, [
+      h('input', { type: 'checkbox', checked: !!picked[k.name], onchange: e => { picked[k.name] = e.target.checked; render(); } }),
+      h('span', { class: 'dot', style: '--c:' + kidColor(k) }), k.name + ' too'
+    ]));
   }
 
   function groupByDate(rows) {
@@ -847,12 +1161,15 @@
     if (t.source === 'music') tags.push(h('span', { class: 'tag', text: 'Music' }));
     else if (t.source === 'manual') tags.push(h('span', { class: 'tag', text: 'One-off' }));
     timingTags(t).forEach(x => { if (x) tags.push(x); });
+    if (t.pending) tags.push(h('span', { text: 'Saving…' }));
+    const icoEl = h('span', { class: 'ico', text: t.icon || '⭐' });
+    const label = h('div', { class: 'label' }, [h('span', { class: 'text', text: t.task }), h('div', { class: 'meta' }, tags)]);
+    if (selecting('Daily')) return pickRow(t, c, [icoEl, label], t.task + (t.date === state.data.today ? '' : ', ' + dayLabel(t.date)));
     const isToday = t.date === state.data.today;
-    return h('div', { class: 'row' + (t.done ? ' done' : ''), style: colorVars(c) }, [
-      isToday ? h('button', { class: 'tick', 'aria-label': (t.done ? 'Uncheck ' : 'Check off ') + t.task, onclick: () => toggle('Daily', t) }, [h('span', { class: 'box' }, [icon('check')])]) : null,
-      h('span', { class: 'ico', text: t.icon || '⭐' }),
-      h('div', { class: 'label' }, [h('span', { class: 'text', text: t.task }), h('div', { class: 'meta' }, tags)]),
-      h('button', { class: 'x', 'aria-label': 'Remove ' + t.task, onclick: () => removeTask(kid, t) }, [icon('x')])
+    return h('div', { class: 'row' + (t.done ? ' done' : '') + (t.pending ? ' saving' : ''), style: colorVars(c) }, [
+      isToday ? h('button', { class: 'tick', disabled: !!t.pending, 'aria-label': (t.done ? 'Uncheck ' : 'Check off ') + t.task, onclick: () => toggle('Daily', t) }, [h('span', { class: 'box' }, [icon('check')])]) : null,
+      icoEl, label,
+      h('button', { class: 'x', disabled: !!t.pending, 'aria-label': 'Remove ' + t.task, onclick: () => removeTask(kid, t) }, [icon('x')])
     ]);
   }
 
@@ -860,31 +1177,41 @@
     const routine = t.source === 'template';
     ask('Take "' + t.task + '" off ' + kid.name + '\'s list' + (t.date === state.data.today ? ' today' : ' for ' + dayLabel(t.date)) + '?',
       routine ? 'It\'s a routine, so it comes back on its next day. To stop it for good, use Routines.' : 'This is a one-off, so it won\'t come back.',
-      'Take it off', async () => {
-        const j = await change({ action: 'remove_many', tab: 'Daily', ids: [t.id] });
-        if (j) toast('Taken off ' + kid.name + '\'s list.');
+      'Take it off', () => {
+        change({ action: 'remove_many', tab: 'Daily', ids: [t.id] }, d => dropRows(d, 'Daily', [t.id]))
+          .then(j => { if (j) toast('Taken off ' + kid.name + '\'s list.'); });
       }, true);
   }
 
-  async function addKidTasks(kid) {
+  /** Tasks from the Kids tab, for this kid and any kids ticked "too". */
+  function addKidTasks(kid, kids) {
     const items = splitItems(state.kidText, false);
     if (!items.length) { toast('Type a task first. One per line for several.'); const t = $('kidText'); if (t) t.focus(); return; }
     if (items.length > MAX_BULK) { toast('That\'s more than ' + MAX_BULK + ' at once.', { bad: true }); return; }
     if (!timingOk(state.kidTiming)) return;
-    const j = await change({ action: 'add_many', tab: 'Daily', kid: kid.name, date: state.kidWhen, icon: state.kidIcon, items: items,
-      minutes: state.kidTiming.minutes, at: state.kidTiming.at });
-    if (!j) return;
+    const typed = { text: state.kidText, timing: state.kidTiming, also: state.kidAlso };
+    const body = { action: 'add_many', tab: 'Daily', date: state.kidWhen, icon: state.kidIcon, items: items,
+      minutes: state.kidTiming.minutes, at: state.kidTiming.at };
+    // One kid: the name alone. Several: the list. (An older web app that doesn't know "kids"
+    // then says "Pick <kid> or <kid>" instead of quietly adding to just one.)
+    if (kids.length > 1) body.kids = kids; else body.kid = kids[0];
+    const when = state.kidWhen;
     state.kidText = '';
     state.kidTiming = { minutes: '', at: '' };
-    render();
-    let msg = j.added ? 'Added ' + plural(j.added, 'task') + ' for ' + state.kidWhen + '.' : '';
-    if ((j.skipped || []).length) msg += ' ' + j.skipped.length + (j.skipped.length === 1 ? ' was' : ' were') + ' already there.';
-    toast(msg.trim(), j.added ? { action: 'Undo', fn: () => change({ action: 'remove_many', tab: 'Daily', ids: j.ids }) } : {});
+    state.kidAlso = {};
+    change(body, d => addLocal(d, body), { failed: () => {
+      if (!state.kidText) { state.kidText = typed.text; state.kidTiming = typed.timing; state.kidAlso = typed.also; render(); }
+    } }).then(j => {
+      if (!j) return;
+      let msg = j.added ? 'Added ' + plural(j.added, 'task') + ' for ' + when + (kids.length > 1 ? ' (' + andList(kids) + ')' : '') + '.' : '';
+      if ((j.skipped || []).length) msg += ' ' + (j.skipped.length === 1 ? '"' + j.skipped[0] + '" was' : j.skipped.length + ' were') + ' already there.';
+      toast(msg.trim(), j.added ? { action: 'Undo', fn: () => change({ action: 'remove_many', tab: 'Daily', ids: j.ids }, d => dropRows(d, 'Daily', j.ids)) } : {});
+    });
   }
 
   /**
    * The "Timer" and "Remind at" boxes. obj keeps what's typed (minutes, at).
-   * On the board, tapping a task with a timer starts it, and it checks itself off when time's up.
+   * On the board, tapping a task with a timer asks "Start 15 minutes?", and it checks itself off when time's up.
    * At the reminder time the board chimes and shows "Time to start ...".
    */
   function timingFields(obj) {
@@ -910,20 +1237,21 @@
     const ed = state.routineEdit;
     const list = [];
     (kid.routines || []).forEach(rt => {
-      list.push(h('div', { class: 'row', style: colorVars(c) }, [
+      list.push(h('div', { class: 'row' + (rt.pending ? ' saving' : ''), style: colorVars(c) }, [
         h('span', { class: 'ico', text: rt.icon || '⭐' }),
         h('div', { class: 'label' }, [h('span', { text: rt.task }), h('div', { class: 'meta' }, [
-          h('span', { class: 'tag', text: daysLabel(rt.days) }), rt.today ? h('span', { class: 'tag', text: 'Today' }) : null].concat(timingTags(rt)))]),
-        h('button', { class: 'x', 'aria-label': 'Timer and reminder for ' + rt.task, 'aria-pressed': String(!!ed && ed.key === rt.key),
+          h('span', { class: 'tag', text: daysLabel(rt.days) }), rt.today ? h('span', { class: 'tag', text: 'Today' }) : null].concat(timingTags(rt),
+          [rt.pending ? h('span', { text: 'Saving…' }) : null]))]),
+        h('button', { class: 'x', disabled: !!rt.pending, 'aria-label': 'Timer and reminder for ' + rt.task, 'aria-pressed': String(!!ed && ed.key === rt.key),
           onclick: () => { state.routineEdit = ed && ed.key === rt.key ? null : { key: rt.key, minutes: rt.minutes ? String(rt.minutes) : '', at: rt.at || '' }; render(); } }, [icon('clock')]),
-        h('button', { class: 'x', 'aria-label': 'Stop ' + rt.task, onclick: () => stopRoutine(kid, rt) }, [icon('x')])
+        h('button', { class: 'x', disabled: !!rt.pending, 'aria-label': 'Stop ' + rt.task, onclick: () => stopRoutine(kid, rt) }, [icon('x')])
       ]));
       if (ed && ed.key === rt.key) {
         list.push(h('div', { class: 'editbox' }, [
           timingFields(ed),
           h('div', { class: 'row-top' }, [
             h('button', { class: 'soft-btn', text: 'Cancel', onclick: () => { state.routineEdit = null; render(); } }),
-            h('button', { class: 'main-btn', 'data-busy': '', disabled: state.busy, text: 'Save', onclick: () => saveRoutineTiming(kid, rt) })
+            h('button', { class: 'main-btn', text: 'Save', onclick: () => saveRoutineTiming(kid, rt) })
           ])
         ]));
       }
@@ -936,8 +1264,9 @@
     } else {
       const dayWords = [['all', 'Every day'], ['weekdays', 'Weekdays'], ['weekends', 'Weekends'], ['some', 'Some days']];
       const runsToday = routineDays() && routineRunsOn(routineDays(), state.data.today);
+      const forKids = [kid.name].concat(otherKids(kid).filter(k => r.also[k.name]).map(k => k.name));
       parts.push(
-        h('div', { class: 'group', text: 'New routine for ' + kid.name }),
+        h('div', { class: 'group', text: 'New routine for ' + andList(forKids) }),
         h('input', { id: 'routineTask', type: 'text', placeholder: 'Go to school', 'aria-label': 'Routine task', maxlength: '60', value: r.task,
           oninput: e => { r.task = e.target.value; } }),
         iconChips('routineIcon'),
@@ -948,12 +1277,15 @@
           class: 'chip text', text: dn, 'aria-pressed': String(r.some.indexOf(dn) !== -1),
           onclick: () => { const i = r.some.indexOf(dn); if (i === -1) r.some.push(dn); else r.some.splice(i, 1); render(); }
         }))) : null,
-        timingFields(r),
+        timingFields(r)
+      );
+      alsoBoxes(kid, r.also).forEach(x => parts.push(x));
+      parts.push(
         runsToday ? h('label', { class: 'check-line' }, [
           h('input', { type: 'checkbox', checked: r.today, onchange: e => { r.today = e.target.checked; } }), 'Put it on today\'s list too']) : null,
         h('div', { class: 'row-top' }, [
           h('button', { class: 'soft-btn', text: 'Cancel', onclick: () => { r.open = false; render(); } }),
-          h('button', { class: 'main-btn', 'data-busy': '', disabled: state.busy, text: 'Add routine', onclick: () => addRoutine(kid) })
+          h('button', { class: 'main-btn', text: 'Add routine', onclick: () => addRoutine(kid, forKids) })
         ])
       );
     }
@@ -974,35 +1306,59 @@
     return days.split(', ').indexOf(day) !== -1;
   }
 
-  async function addRoutine(kid) {
+  /** A routine for this kid and any kids ticked "too". The form closes at once and comes back if it doesn't save. */
+  function addRoutine(kid, kids) {
     const r = state.routine;
     const task = String(r.task || '').trim();
     if (!task) { toast('Type the routine first, like "Go to school".'); const t = $('routineTask'); if (t) t.focus(); return; }
     const days = routineDays();
     if (!days) { toast('Pick at least one day.'); return; }
     if (!timingOk(r)) return;
-    const j = await change({ action: 'routine_add', kid: kid.name, task: task, icon: r.icon, days: days, today: r.today, minutes: r.minutes, at: r.at });
-    if (!j) return;
-    state.routine = { open: false, task: '', icon: '⭐', days: 'all', some: [], today: true, minutes: '', at: '' };
-    render();
-    toast('"' + task + '" added for ' + kid.name + ' (' + daysLabel(days).toLowerCase() + ')' + (j.added_today ? ', starting today.' : '.'));
+    const body = { action: 'routine_add', task: task, icon: r.icon, days: days, today: r.today, minutes: r.minutes, at: r.at };
+    if (kids.length > 1) body.kids = kids; else body.kid = kids[0];
+    const form = r;
+    state.routine = newRoutineForm();
+    const onToday = r.today && routineRunsOn(days, state.data.today);
+    change(body, d => {
+      kids.forEach(name => {
+        const k = (d.kids || []).find(x => x.name === name);
+        if (!k) return;
+        k.routines = (k.routines || []).concat([{ key: tmpId(), task: task, icon: body.icon, days: days, today: routineRunsOn(days, d.today),
+          minutes: Number(body.minutes) || 0, at: body.at || '', pending: true }]);
+        if (onToday) addLocal(d, { tab: 'Daily', kid: name, date: 'today', items: [task], icon: body.icon, minutes: body.minutes, at: body.at });
+      });
+    }, { failed: () => { if (!state.routine.open) { state.routine = form; render(); } } }).then(j => {
+      if (!j) return;
+      const added = j.added_for || kids;
+      let msg = '"' + task + '" added for ' + andList(added) + ' (' + daysLabel(days).toLowerCase() + ')' + (j.added_today ? ', starting today.' : '.');
+      if ((j.skipped || []).length) msg += ' ' + andList(j.skipped) + (j.skipped.length > 1 ? ' already have it.' : ' already has it.');
+      toast(msg);
+    });
   }
 
-  async function saveRoutineTiming(kid, rt) {
+  function saveRoutineTiming(kid, rt) {
     const ed = state.routineEdit;
     if (!ed || !timingOk(ed)) return;
-    const j = await change({ action: 'routine_edit', key: rt.key, minutes: ed.minutes, at: ed.at });
-    if (!j) return;
+    const key = rt.key, minutes = Number(ed.minutes) || 0, at = ed.at || '';
     state.routineEdit = null;
-    render();
-    const parts = [j.minutes ? j.minutes + ' min timer' : 'no timer', j.at ? 'reminder at ' + hm12(j.at) : 'no reminder'];
-    toast('"' + rt.task + '": ' + parts.join(', ') + '.' + (j.changed_today ? ' Today\'s list too.' : ''));
+    change({ action: 'routine_edit', key: key, minutes: ed.minutes, at: ed.at }, d => {
+      (d.kids || []).forEach(k => (k.routines || []).forEach(x => { if (x.key === key) { x.minutes = minutes; x.at = at; } }));
+    }).then(j => {
+      if (!j) return;
+      const parts = [j.minutes ? j.minutes + ' min timer' : 'no timer', j.at ? 'reminder at ' + hm12(j.at) : 'no reminder'];
+      toast('"' + rt.task + '": ' + parts.join(', ') + '.' + (j.changed_today ? ' Today\'s list too.' : ''));
+    });
   }
 
   function stopRoutine(kid, rt) {
-    ask('Stop "' + rt.task + '" for ' + kid.name + '?', 'It won\'t come back on ' + daysLabel(rt.days).toLowerCase() + '. Today\'s copy comes off too if it isn\'t checked off.', 'Stop it', async () => {
-      const j = await change({ action: 'routine_remove', key: rt.key });
-      if (j) toast(j.removed ? '"' + rt.task + '" stopped.' : 'That routine was already gone.');
+    ask('Stop "' + rt.task + '" for ' + kid.name + '?', 'It won\'t come back on ' + daysLabel(rt.days).toLowerCase() + '. Today\'s copy comes off too if it isn\'t checked off.', 'Stop it', () => {
+      const key = rt.key, name = kid.name, task = rt.task;
+      change({ action: 'routine_remove', key: key }, d => {
+        const k = (d.kids || []).find(x => x.name === name);
+        if (!k) return;
+        k.routines = (k.routines || []).filter(x => x.key !== key);
+        k.tasks = (k.tasks || []).filter(t => !(t.date === d.today && t.source === 'template' && !t.done && sameText(t.task, task)));
+      }).then(j => { if (j) toast(j.removed ? '"' + task + '" stopped.' : 'That routine was already gone.'); });
     }, true);
   }
 
@@ -1110,14 +1466,14 @@
     };
 
     const waitCard = h('section', { class: 'card', style: '--c:#FF8A00' }, [
-      h('h2', {}, ['Waiting for you', waiting.length > 1 ? h('button', { class: 'soft-btn good', 'data-busy': '', disabled: state.busy, text: 'Approve all',
+      h('h2', {}, ['Waiting for you', waiting.length > 1 ? h('button', { class: 'soft-btn good', text: 'Approve all',
         onclick: () => approve(waiting.map(p => p.id), true) }) : null])
     ].concat(waiting.length ? waiting.map(p => h('div', { class: 'row stack', style: colorVars(kidColor(kidOf(p.kid))) }, [
       h('span', { class: 'ico muted' }, [icon('music')]),
       h('div', { class: 'label' }, [h('span', { text: p.task }), h('div', { class: 'meta', text: p.kid + ' · ' + range(p) })]),
       h('div', { class: 'row-acts' }, [
-        h('button', { class: 'soft-btn good', 'data-busy': '', disabled: state.busy, text: 'Approve', 'aria-label': 'Approve ' + p.task, onclick: () => approve([p.id]) }),
-        h('button', { class: 'soft-btn bad', 'data-busy': '', disabled: state.busy, text: 'No', 'aria-label': 'Say no to ' + p.task, onclick: () => reject(p) })
+        h('button', { class: 'soft-btn good', text: 'Approve', 'aria-label': 'Approve ' + p.task, onclick: () => approve([p.id]) }),
+        h('button', { class: 'soft-btn bad', text: 'No', 'aria-label': 'Say no to ' + p.task, onclick: () => reject(p) })
       ])
     ])) : [h('div', { class: 'empty', text: 'Nothing waiting. Music practice from the Thursday email shows up here for you to approve.' })]));
 
@@ -1125,21 +1481,24 @@
       h('span', { class: 'ico muted' }, [icon('music')]),
       h('div', { class: 'label' }, [h('span', { text: p.task }), h('div', { class: 'meta', text: p.kid + (p.to_date ? ' · until ' + niceDate(p.to_date) : '') })]),
       h('button', { class: 'soft-btn', text: 'Stop', 'aria-label': 'Stop ' + p.task, onclick: () => ask('Stop "' + p.task + '"?', 'It won\'t show on ' + p.kid + '\'s list from tomorrow.', 'Stop it',
-        async () => { const j = await change({ action: 'reject', ids: [p.id] }); if (j) toast('Stopped.'); }, true) })
+        () => change({ action: 'reject', ids: [p.id] }, setStatus([p.id], 'rejected')).then(j => { if (j) toast('Stopped.'); }), true) })
     ])))) : null;
 
     return [waitCard, runCard];
   }
 
-  async function approve(ids, all) {
-    const j = await change({ action: 'approve', ids: ids });
-    if (!j) return;
-    toast((all ? 'All approved.' : 'Approved.') + (j.added_today ? ' It\'s on today\'s list.' : ' It starts on the next music day.'));
+  /** Shows music practice as approved or said no to, while it saves. */
+  function setStatus(ids, status) {
+    return d => (d.pending || []).forEach(p => { if (ids.indexOf(p.id) !== -1) p.status = status; });
+  }
+  function approve(ids, all) {
+    change({ action: 'approve', ids: ids }, setStatus(ids, 'approved')).then(j => {
+      if (j) toast((all ? 'All approved.' : 'Approved.') + (j.added_today ? ' It\'s on today\'s list.' : ' It starts on the next music day.'));
+    });
   }
   function reject(p) {
-    ask('Say no to "' + p.task + '"?', 'It won\'t go on ' + p.kid + '\'s list.', 'Say no', async () => {
-      const j = await change({ action: 'reject', ids: [p.id] });
-      if (j) toast('Left off the list.');
+    ask('Say no to "' + p.task + '"?', 'It won\'t go on ' + p.kid + '\'s list.', 'Say no', () => {
+      change({ action: 'reject', ids: [p.id] }, setStatus([p.id], 'rejected')).then(j => { if (j) toast('Left off the list.'); });
     }, true);
   }
 
@@ -1190,7 +1549,7 @@
       h('div', { class: 'acts' }, [
         h('button', { class: 'soft-btn bad', text: 'Forget this phone', onclick: () => ask('Forget this phone?', 'The app stops working here until you open a setup link again.', 'Forget it', () => {
           ['setup', 'data', 'stats', 'kid', 'tab'].forEach(k => { try { localStorage.removeItem(STORE[k]); } catch (e) { /* fine */ } });
-          state.setup = null; state.data = null; state.stats = null; render();
+          state.setup = null; state.server = null; state.data = null; state.stats = null; render();
         }, true) }),
         h('button', { class: 'main-btn', text: 'Close', onclick: close })
       ])
@@ -1211,7 +1570,7 @@
     state.setup = readLocal(STORE.setup);
     readSetupLink();
     const saved = readLocal(STORE.data);
-    if (state.setup && saved && saved.data) { state.data = saved.data; state.lastOk = saved.at || 0; }
+    if (state.setup && saved && saved.data) { state.server = saved.data; relayer(); state.lastOk = saved.at || 0; }
     state.stats = state.setup ? readLocal(STORE.stats) : null;
     const tab = readLocal(STORE.tab);
     if (TABS.some(t => t.id === tab)) state.tab = tab;
