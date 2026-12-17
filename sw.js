@@ -8,7 +8,7 @@
  *
  * After changing any app file, bump VERSION so phones drop the old copy.
  */
-const VERSION = 'fb-app-6';
+const VERSION = 'fb-app-7';
 const FILES = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png'];
 
 self.addEventListener('install', event => {

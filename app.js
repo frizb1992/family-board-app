@@ -23,7 +23,7 @@
   // 1. Settings you can change
   // =====================================================================
 
-  const APP_VERSION = '1.5 (Dec 2026)';
+  const APP_VERSION = '1.6 (Dec 2026)';
 
   // Only a Google Apps Script web app address is accepted from a setup link.
   const API_PATTERN = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
@@ -971,6 +971,12 @@
     ]);
   }
 
+  /** "tomorrow" or "9 days to go", for countdown events. */
+  function daysToGo(from, to) {
+    const n = Math.round((keyDate(to) - keyDate(from)) / 86400000);
+    return n === 1 ? 'tomorrow' : n + ' days to go';
+  }
+
   function eventRow(e, k, whole, now) {
     const who = (e.who || []).filter(Boolean);
     const colors = who.length ? who.map(personColor) : [familyColor()];
@@ -988,6 +994,7 @@
       h('span', { class: 'evbody' }, [
         h('span', { class: 'evtitle' }, who.map(n => h('span', { class: 'evwho', style: colorVars(personColor(n)) }, [h('span', { class: 'dot' }), n])).concat([h('span', { text: e.title || '(no title)' })])),
         e.location ? h('span', { class: 'evplace' }, [icon('pin'), h('span', { text: e.location })]) : null,
+        e.countdown && e.start_date > now.date ? h('span', { class: 'evplace', text: '⏳ On the board: ' + daysToGo(now.date, e.start_date) }) : null,
         e.pending ? h('span', { class: 'evplace', text: 'Saving…' }) : null
       ])
     ];
@@ -1009,7 +1016,7 @@
     const d = state.data;
     if (!d) return;
     opts = opts || {};
-    f = Object.assign({ title: '', who: [], date: d.today, allDay: false, start: '', end: '', location: '' }, f);
+    f = Object.assign({ title: '', who: [], date: d.today, allDay: false, start: '', end: '', location: '', countdown: false }, f);
     const lastDay = addDays(d.today, 366);
     const names = people().filter(p => p.kind !== 'family').map(p => p.name);
     const sheet = $('sheet');
@@ -1047,6 +1054,9 @@
         ]),
         h('input', { type: 'text', class: 'gap', maxlength: '80', placeholder: 'Where (you can leave it blank)', 'aria-label': 'Where', value: f.location,
           oninput: e => { f.location = e.target.value; } }),
+        // Shows "9 days  Zoo trip" at the top of the board until the day comes.
+        h('label', { class: 'check-line low' }, [
+          h('input', { type: 'checkbox', checked: f.countdown, onchange: e => { f.countdown = e.target.checked; } }), 'Count down on the board']),
         h('div', { class: 'acts' }, [
           h('button', { class: 'soft-btn', text: 'Cancel', onclick: close }),
           h('button', { class: 'main-btn', text: opts.button || 'Add event', onclick: save })
@@ -1067,6 +1077,7 @@
       close();
       const body = { action: 'event_add', title: title, who: f.who.slice(), date: f.date, all_day: f.allDay,
         start: f.allDay ? '' : f.start, end: f.allDay ? '' : f.end, location: f.location.replace(/\s+/g, ' ').trim() };
+      if (f.countdown) body.countdown = true;
       if (opts.submit) { opts.submit(body, f, names); return; }
       toast('Adding "' + title + '" to the calendar…');
       change(body, data => addEventLocal(data, body, names), {
@@ -1093,7 +1104,7 @@
     }
     d.events.push({ id: tmpId(), title: body.title, who: who, all_day: body.all_day,
       start: body.all_day ? '' : body.date + 'T' + body.start, end: body.all_day ? '' : endDate + 'T' + end,
-      start_date: body.date, end_date: endDate, location: body.location, pending: true });
+      start_date: body.date, end_date: endDate, location: body.location, countdown: !!body.countdown, pending: true });
   }
 
   // ----- Kids tab -----
@@ -1602,7 +1613,7 @@
       note: r.end_date && r.end_date > r.date ? 'It lasts until ' + niceDate(r.end_date) + '. Moving the first day makes it a one-day event.' : '',
       submit: (body, form, names) => {
         toast('Adding "' + body.title + '" to the calendar…');
-        const edit = { title: body.title, who: body.who, date: body.date, all_day: body.all_day, start: body.start, end: body.end, location: body.location };
+        const edit = { title: body.title, who: body.who, date: body.date, all_day: body.all_day, start: body.start, end: body.end, location: body.location, countdown: !!body.countdown };
         change({ action: 'inbox_approve', ids: [r.id], added_by: whoAmI(), edit: edit }, d => { dropInbox([r.id])(d); addEventLocal(d, body, names); }, {
           failed: j => eventForm(form, (j && j.error) || 'No connection, so it didn\'t save. Try again when you have signal.', opts)
         }).then(j => { if (j) toast('"' + body.title + '" is on the calendar for ' + dayLabel(body.date) + '.'); });
