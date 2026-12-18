@@ -23,7 +23,7 @@
   // 1. Settings you can change
   // =====================================================================
 
-  const APP_VERSION = '1.7 (Dec 2026)';
+  const APP_VERSION = '1.8 (Dec 2026)';
 
   // Only a Google Apps Script web app address is accepted from a setup link.
   const API_PATTERN = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
@@ -46,20 +46,21 @@
   // Icons to pick from for kid tasks and routines.
   const TASK_ICONS = ['⭐', '🏫', '🚌', '🛏️', '🪥', '👕', '🎒', '✏️', '📚', '🍽️', '🧹', '🧺', '🐟', '🐶', '🚿', '🎵', '🌙', '🗑️'];
 
-  // The tabs along the bottom: label and color.
+  // The tabs along the bottom: label, icon, and the title at the top of the screen.
+  // Stats is inside the Kids tab (since 1.8).
   const TABS = [
-    { id: 'add', label: 'Add', color: '#FF4F8B', icon: 'plus' },
-    { id: 'ask', label: 'Ask', color: '#7B61FF', icon: 'spark' },
-    { id: 'cal', label: 'Calendar', color: '#3B5BDB', icon: 'calendar' },
-    { id: 'lists', label: 'Lists', color: '#14B8A6', icon: 'list' },
-    { id: 'kids', label: 'Kids', color: '#9B5DE5', icon: 'star' },
-    { id: 'stats', label: 'Stats', color: '#4C6FFF', icon: 'chart' },
-    { id: 'inbox', label: 'Inbox', color: '#FF8A00', icon: 'inbox' }
+    { id: 'add', label: 'Add', title: 'Add', icon: 'plus' },
+    { id: 'ask', label: 'Ask', title: 'Ask Claude', icon: 'spark' },
+    { id: 'cal', label: 'Calendar', title: 'Calendar', icon: 'calendar' },
+    { id: 'lists', label: 'Lists', title: 'Lists', icon: 'list' },
+    { id: 'kids', label: 'Kids', title: 'Kids', icon: 'star' },
+    { id: 'inbox', label: 'Inbox', title: 'Inbox', icon: 'inbox' }
   ];
 
   // What this phone remembers (only on this phone).
   const STORE = {
-    setup: 'fbapp_setup', data: 'fbapp_data', stats: 'fbapp_stats', tab: 'fbapp_tab', kid: 'fbapp_kid', noInstall: 'fbapp_no_install'
+    setup: 'fbapp_setup', data: 'fbapp_data', stats: 'fbapp_stats', tab: 'fbapp_tab', kid: 'fbapp_kid', noInstall: 'fbapp_no_install',
+    kidsView: 'fbapp_kids_view'
   };
 
 
@@ -243,6 +244,7 @@
     routine: newRoutineForm(),
     routineEdit: null,     // { key, minutes, at } while a routine's timer and time are being changed
     statsRange: 'week', statsView: 'chart', statsPick: -1,
+    kidsView: 'lists',     // the Kids tab shows the kids' lists or the stats
     select: null,          // { tab, ids } while picking several rows to remove
     askText: '', askChat: [], asking: false, askLogAll: false,   // the Ask tab (this visit only)
     offline: false, problem: '', loading: false, statsLoading: false, lastOk: 0,
@@ -333,7 +335,7 @@
     state.loading = false;
     paintTop();
     render();
-    if (state.tab === 'stats') loadStats();
+    if (onStats()) loadStats();
   }
 
   async function loadStats() {
@@ -344,7 +346,17 @@
       if (j && j.ok) { state.stats = j; saveLocal(STORE.stats, j); }
     } catch (e) { /* the last stats stay */ }
     state.statsLoading = false;
-    if (state.tab === 'stats') render();
+    if (onStats()) render();
+  }
+
+  /** True when the Kids tab is showing the stats. */
+  function onStats() { return state.tab === 'kids' && state.kidsView === 'stats'; }
+  /** Asks for the stats again if they're from another day or more than 2 minutes old. */
+  function freshStats(force) {
+    if (force || !state.stats || state.stats.today !== (state.data && state.data.today) || Date.now() - (state.statsAt || 0) > 120000) {
+      state.statsAt = Date.now();
+      loadStats();
+    }
   }
 
   // ----- Changes: on screen at once, saved in the background -----
@@ -501,7 +513,7 @@
     if (!state.data) {
       parts.push(h('div', { class: 'card empty', text: state.offline ? 'Can\'t reach the board yet. Check your signal, then tap refresh.' : 'Loading…' }));
     } else {
-      const screens = { add: addScreen, ask: askScreen, cal: calScreen, lists: listsScreen, kids: kidsScreen, stats: statsScreen, inbox: inboxScreen };
+      const screens = { add: addScreen, ask: askScreen, cal: calScreen, lists: listsScreen, kids: kidsScreen, inbox: inboxScreen };
       parts.push.apply(parts, screens[state.tab]());
       parts.push(selectBar());
     }
@@ -515,8 +527,13 @@
   });
 
   function paintTop() {
-    $('who').textContent = state.setup && state.setup.w ? state.setup.w : '';
-    $('who').classList.toggle('hidden', !(state.setup && state.setup.w));
+    const w = state.setup && state.setup.w ? state.setup.w : '';
+    const me = $('who');
+    me.textContent = w ? w.charAt(0).toUpperCase() : '';
+    me.setAttribute('style', w ? colorVars(personColor(w)) : '');
+    me.setAttribute('aria-label', w ? 'This phone is set up for ' + w : '');
+    me.title = w;
+    me.classList.toggle('hidden', !w);
     const st = $('status');
     const saving = savingCount() > 0;
     st.classList.toggle('hidden', !state.offline && !saving);
@@ -525,11 +542,20 @@
     $('refresh').classList.toggle('spin', state.loading || saving);
   }
 
+  function paintTitle() {
+    const t = TABS.find(x => x.id === state.tab);
+    $('title').textContent = t ? t.title : 'Family Board';
+    $('kicker').textContent = state.data && state.data.today ? longDate(state.data.today) : 'Family Board';
+    // How tall the top bar is, so things that stay put while scrolling sit just under it.
+    requestAnimationFrame(() => { const top = $('top'); if (top && top.offsetHeight) document.documentElement.style.setProperty('--toph', top.offsetHeight + 'px'); });
+  }
+
   function paintNav() {
+    paintTitle();
     // The Inbox badge: suggestions from emails plus music practice, waiting for you.
     const pending = state.data ? inboxRows().length + waitingMusic().length : 0;
     $('navInner').replaceChildren.apply($('navInner'), TABS.map(t => h('button', {
-      class: 'navbtn', style: colorVars(t.color), 'aria-current': state.tab === t.id ? 'page' : null,
+      class: 'navbtn', 'aria-current': state.tab === t.id ? 'page' : null,
       onclick: () => goTab(t.id)
     }, [h('span', { class: 'ic' }, [icon(t.icon)]), t.label, t.id === 'inbox' && pending ? h('span', { class: 'badge', text: String(pending), 'aria-label': pending + ' waiting' }) : null])));
   }
@@ -540,10 +566,7 @@
     saveLocal(STORE.tab, id);
     render();
     window.scrollTo(0, 0);
-    if (id === 'stats' && (!state.stats || state.stats.today !== (state.data && state.data.today) || Date.now() - (state.statsAt || 0) > 120000)) {
-      state.statsAt = Date.now();
-      loadStats();
-    }
+    if (onStats()) freshStats();
   }
 
   // ----- Setup screen (no link yet) -----
@@ -584,16 +607,16 @@
         h('h2', {}, ['Shopping']),
         h('div', { class: 'grid' }, cats.map(c => {
           const look = CATEGORY_LOOK[c.toLowerCase()] || CATEGORY_LOOK.other;
-          return choice(c, look[0], () => addItems('Shopping', { category: c }, c), true);
+          return choice(c, look[0], () => addItems('Shopping', { category: c }, c), true, look[1]);
         }))
       ]),
       h('section', { class: 'card' }, [
         h('h2', {}, ['Lists']),
         h('div', { class: 'grid' }, (d.parents || []).map(p =>
-          choice(p.name + '\'s to-do', personColor(p.name), () => addItems('Todo', { 'for': p.name }, p.name + '\'s to-do list')))
+          choice(p.name + '\'s to-do', personColor(p.name), () => addItems('Todo', { 'for': p.name }, p.name + '\'s to-do list'), false, initial(p.name)))
           .concat([
-            choice('Shared to-do', TODO_COLOR, () => addItems('Todo', { 'for': '' }, 'the shared to-do list')),
-            choice('Note', NOTE_LOOK[state.noteColor] || NOTE_LOOK.yellow, addNote)
+            choice('Shared to-do', TODO_COLOR, () => addItems('Todo', { 'for': '' }, 'the shared to-do list'), false, icon('list')),
+            choice('Note', NOTE_LOOK[state.noteColor] || NOTE_LOOK.yellow, addNote, false, icon('note'))
           ])),
         h('div', { class: 'dots', role: 'group', 'aria-label': 'Note color' }, Object.keys(NOTE_LOOK).map(c => h('button', {
           class: 'colordot', style: '--c:' + NOTE_LOOK[c], 'aria-label': c + ' note', 'aria-pressed': String(state.noteColor === c),
@@ -603,9 +626,9 @@
       h('section', { class: 'card' }, [
         h('h2', {}, ['For the kids', whenSwitch('addWhen')]),
         h('div', { class: 'grid' }, (d.kids || []).map(k =>
-          choice(k.name, kidColor(k), () => addItems('Daily', { kid: k.name, date: state.addWhen }, k.name + '\'s list for ' + state.addWhen)))
+          choice(k.name, kidColor(k), () => addItems('Daily', { kid: k.name, date: state.addWhen }, k.name + '\'s list for ' + state.addWhen), false, initial(k.name)))
           .concat((d.kids || []).length > 1 ? [choice((d.kids.length === 2 ? 'Both kids' : 'All the kids'), familyColor(),
-            () => addItems('Daily', { kids: d.kids.map(k => k.name), date: state.addWhen }, andList(d.kids.map(k => k.name)) + '\'s lists for ' + state.addWhen))] : [])),
+            () => addItems('Daily', { kids: d.kids.map(k => k.name), date: state.addWhen }, andList(d.kids.map(k => k.name)) + '\'s lists for ' + state.addWhen), false, icon('star'))] : [])),
         h('p', { class: 'lead', text: who ? 'Shopping and to-dos say "added by ' + who + '".' : '' })
       ])
       ])
@@ -614,11 +637,18 @@
     return parts;
   }
 
-  /** A plain button with a small color dot, used on the Add tab. */
-  function choice(label, color, onclick, cap) {
-    return h('button', { class: 'choice' + (cap ? ' cap' : ''), style: colorVars(color), onclick: onclick },
-      [h('span', { class: 'dot' }), label]);
+  /**
+   * A tile on the Add tab: a small picture (an emoji, a person's initial, or an icon) and its name.
+   * glyph: '🥦', 'D', or an icon from icon(). Fixed pictures and names from Config only.
+   */
+  function choice(label, color, onclick, cap, glyph) {
+    const letter = typeof glyph === 'string' && /^[A-Z]$/.test(glyph);
+    return h('button', { class: 'choice' + (cap ? ' cap' : ''), style: colorVars(color), onclick: onclick }, [
+      h('span', { class: 'glyph' + (letter ? ' letter' : typeof glyph === 'string' ? ' emoji' : '') }, [glyph || h('span', { class: 'dot' })]),
+      h('span', { class: 'clabel', text: String(label).replace(/-/g, '\u2011') })   // \u2011 keeps "to-do" together when a name wraps
+    ]);
   }
+  function initial(name) { return String(name || '?').charAt(0).toUpperCase(); }
 
   // Wide enough for side-by-side cards: the Fold opened up, or a tablet.
   const WIDE = window.matchMedia('(min-width: 720px)');
@@ -1112,7 +1142,20 @@
 
   // ----- Kids tab -----
 
+  /** Lists or Stats, at the top of the Kids tab. */
+  function kidsViewSwitch() {
+    return h('div', { class: 'seg full top', role: 'group', 'aria-label': 'Lists or stats' }, [['lists', 'Lists'], ['stats', 'Stats']].map(x => h('button', {
+      'aria-pressed': String(state.kidsView === x[0]), text: x[1],
+      onclick: () => {
+        state.kidsView = x[0]; saveLocal(STORE.kidsView, x[0]); state.select = null;
+        render(); window.scrollTo(0, 0);
+        if (x[0] === 'stats') freshStats();
+      }
+    })));
+  }
+
   function kidsScreen() {
+    if (state.kidsView === 'stats') return [kidsViewSwitch()].concat(statsScreen());
     const d = state.data;
     const kid = (d.kids || []).find(k => k.name === state.kid);
     if (!kid) return [h('div', { class: 'card empty', text: 'No kids in Config yet.' })];
@@ -1129,7 +1172,7 @@
         state.routine.open = false; state.routine.also = {}; state.routineEdit = null; state.kidAlso = {}; state.select = null;
         render();
       }
-    }, [h('span', { class: 'dot' }), k.name])));
+    }, [h('span', { class: 'av', text: k.name.charAt(0).toUpperCase() }), k.name])));
 
     // The nightly job builds each day's lists at 3 AM. If it didn't run, the board or this app
     // built them later in the morning instead (Nightly.gs), and this says so.
@@ -1160,7 +1203,7 @@
       h('button', { class: 'main-btn wide', text: 'Add to ' + andList(taskKids) + '\'s ' + (taskKids.length > 1 ? 'lists' : 'list'), onclick: () => addKidTasks(kid, taskKids) })
     ]));
 
-    return [picker, builtNote, h('div', { class: 'cols two' }, [h('div', {}, [todayCard, laterCard]), h('div', {}, [addCard, routinesCard(kid, c)])])];
+    return [kidsViewSwitch(), picker, builtNote, h('div', { class: 'cols two' }, [h('div', {}, [todayCard, laterCard]), h('div', {}, [addCard, routinesCard(kid, c)])])];
   }
 
   function otherKids(kid) { return (state.data.kids || []).filter(k => k.name !== kid.name); }
@@ -1903,7 +1946,7 @@
       h('p', { text: 'To move the app to a new phone, open the setup link there. If a phone is lost, run makeNewParentToken in Apps Script.' }),
       h('div', { class: 'acts' }, [
         h('button', { class: 'soft-btn bad', text: 'Forget this phone', onclick: () => ask('Forget this phone?', 'The app stops working here until you open a setup link again.', 'Forget it', () => {
-          ['setup', 'data', 'stats', 'kid', 'tab'].forEach(k => { try { localStorage.removeItem(STORE[k]); } catch (e) { /* fine */ } });
+          ['setup', 'data', 'stats', 'kid', 'tab', 'kidsView'].forEach(k => { try { localStorage.removeItem(STORE[k]); } catch (e) { /* fine */ } });
           state.setup = null; state.server = null; state.data = null; state.stats = null; render();
         }, true) }),
         h('button', { class: 'main-btn', text: 'Close', onclick: close })
@@ -1929,13 +1972,15 @@
     state.stats = state.setup ? readLocal(STORE.stats) : null;
     let tab = readLocal(STORE.tab);
     if (tab === 'music') tab = 'inbox';   // the Music tab became the Inbox in 1.5
+    if (readLocal(STORE.kidsView) === 'stats') state.kidsView = 'stats';
+    if (tab === 'stats') { tab = 'kids'; state.kidsView = 'stats'; }   // Stats moved inside Kids in 1.8
     if (TABS.some(t => t.id === tab)) state.tab = tab;
     state.kid = readLocal(STORE.kid) || '';
     if (state.data && !(state.data.kids || []).some(k => k.name === state.kid)) state.kid = (state.data.kids[0] || {}).name || '';
 
     $('refresh').appendChild(icon('refresh'));
     $('settings').appendChild(icon('gear'));
-    $('refresh').addEventListener('click', () => { load(); if (state.tab === 'stats') { state.statsAt = Date.now(); loadStats(); } });
+    $('refresh').addEventListener('click', () => { load(); if (onStats()) freshStats(true); });
     $('settings').addEventListener('click', settings);
 
     window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); state.installEvent = e; render(); });
@@ -1955,7 +2000,7 @@
     paintTop();
     render();
     if (state.justSetUp) toast('Set up for ' + (state.setup.w || 'you') + '. Next: install the app.');
-    if (state.setup) { load(); if (state.tab === 'stats') loadStats(); }
+    if (state.setup) { load(); if (onStats()) loadStats(); }
 
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { /* the app still works without it */ });
   }
