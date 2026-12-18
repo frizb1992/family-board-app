@@ -23,7 +23,7 @@
   // 1. Settings you can change
   // =====================================================================
 
-  const APP_VERSION = '1.6 (Dec 2026)';
+  const APP_VERSION = '1.7 (Dec 2026)';
 
   // Only a Google Apps Script web app address is accepted from a setup link.
   const API_PATTERN = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
@@ -49,6 +49,7 @@
   // The tabs along the bottom: label and color.
   const TABS = [
     { id: 'add', label: 'Add', color: '#FF4F8B', icon: 'plus' },
+    { id: 'ask', label: 'Ask', color: '#7B61FF', icon: 'spark' },
     { id: 'cal', label: 'Calendar', color: '#3B5BDB', icon: 'calendar' },
     { id: 'lists', label: 'Lists', color: '#14B8A6', icon: 'list' },
     { id: 'kids', label: 'Kids', color: '#9B5DE5', icon: 'star' },
@@ -105,6 +106,7 @@
     calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
     pin: '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0C18.5 15.4 12 21 12 21z"/><circle cx="12" cy="10" r="2.3"/>',
     swap: '<path d="M5 8h13l-3.5-3.5M19 16H6l3.5 3.5"/>',
+    spark: '<path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1-5.1-1.9 5.1-1.9z"/><path d="M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/>',
     inbox: '<path d="M4 13.5l2.4-7A2 2 0 0 1 8.3 5h7.4a2 2 0 0 1 1.9 1.5l2.4 7V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M4 13.5h4.5l1.5 2.5h4l1.5-2.5H20"/>',
     cart: '<path d="M3.5 4.5h2.2l2.1 10.2a1.5 1.5 0 0 0 1.5 1.2h7.6a1.5 1.5 0 0 0 1.5-1.1l1.6-6.3H6.6"/><circle cx="9.5" cy="19.5" r="1.3"/><circle cx="17" cy="19.5" r="1.3"/>',
     note: '<path d="M5 4.5h14v9.5l-5.5 5.5H5z"/><path d="M13.5 19.5V14H19"/>',
@@ -242,6 +244,7 @@
     routineEdit: null,     // { key, minutes, at } while a routine's timer and time are being changed
     statsRange: 'week', statsView: 'chart', statsPick: -1,
     select: null,          // { tab, ids } while picking several rows to remove
+    askText: '', askChat: [], asking: false, askLogAll: false,   // the Ask tab (this visit only)
     offline: false, problem: '', loading: false, statsLoading: false, lastOk: 0,
     installEvent: null, setupError: ''
   };
@@ -498,7 +501,7 @@
     if (!state.data) {
       parts.push(h('div', { class: 'card empty', text: state.offline ? 'Can\'t reach the board yet. Check your signal, then tap refresh.' : 'Loading…' }));
     } else {
-      const screens = { add: addScreen, cal: calScreen, lists: listsScreen, kids: kidsScreen, stats: statsScreen, inbox: inboxScreen };
+      const screens = { add: addScreen, ask: askScreen, cal: calScreen, lists: listsScreen, kids: kidsScreen, stats: statsScreen, inbox: inboxScreen };
       parts.push.apply(parts, screens[state.tab]());
       parts.push(selectBar());
     }
@@ -1472,6 +1475,128 @@
         h('b', { style: 'padding-right:10px', text: plural(x.days, 'day') })
       ])) : [h('div', { class: 'empty', text: 'Nothing carried over. Nice.' })]));
   }
+
+  // ----- Ask tab (Ask Claude) -----
+  // Ask a question about the family's week, or ask it to add things. What it adds happens
+  // right away, and its card has an Undo button for 10 minutes. Below: what was asked on
+  // the board and in the app in the last 30 days.
+
+  // Ready questions under the box. These only ask; nothing gets added from them.
+  const ASK_IDEAS = ['What\'s on this weekend?', 'What\'s for dinner this week?', 'What do the kids have left today?', 'What\'s the weather this week?'];
+
+  function askScreen() {
+    const d = state.data;
+    if (d.ask_on === undefined) {
+      return [h('div', { class: 'card empty', text: 'Ask Claude needs the newest Apps Script code. See Part L in the README.' })];
+    }
+    if (!d.ask_on) {
+      return [h('div', { class: 'card empty', text: 'Ask Claude needs the Claude key in Apps Script (CLAUDE_API_KEY in Script Properties, from Part J).' }), askLogCard()];
+    }
+    const box = h('input', {
+      type: 'text', id: 'askText', maxlength: '300', autocomplete: 'off', enterkeyhint: 'send',
+      placeholder: state.askChat.length ? 'Ask a follow-up…' : 'Ask anything, or "add milk and eggs"', 'aria-label': 'Your question',
+      value: state.askText, disabled: state.asking,
+      oninput: e => { state.askText = e.target.value; },
+      onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); askClaude(state.askText); } }
+    });
+    const parts = [
+      h('div', { class: 'entry' }, [
+        h('div', { class: 'askrow' }, [box,
+          h('button', { class: 'main-btn', text: state.asking ? 'Asking…' : 'Ask', disabled: state.asking, onclick: () => askClaude(state.askText) })]),
+        h('div', { class: 'hint', text: state.asking ? 'Claude is thinking…' : 'What it adds goes on right away. Each answer has Undo for 10 minutes.' })
+      ])
+    ];
+    if (!state.askChat.length) {
+      parts.push(h('div', { class: 'chips askideas' }, ASK_IDEAS.map(q => h('button', { class: 'chip text', text: q, disabled: state.asking, onclick: () => askClaude(q) }))));
+    } else {
+      parts.push(h('div', { class: 'askchat' }, state.askChat.slice().reverse().map(askCard)));
+      if (!state.asking) parts.push(h('button', { class: 'dashed', text: 'New question (start over)', onclick: () => { state.askChat = []; render(); } }));
+    }
+    parts.push(askLogCard());
+    return parts;
+  }
+
+  /** One question and its answer, with what was added and Undo. */
+  function askCard(x) {
+    const canUndo = x.askId && !x.undone && Date.now() < x.undoUntil;
+    return h('section', { class: 'card askcard' + (x.error ? ' problem' : '') }, [
+      h('div', { class: 'askq', text: x.q }),
+      x.pending ? h('div', { class: 'aska muted', text: 'Thinking…' }) : null,
+      x.a ? h('div', { class: 'aska', text: x.a }) : null,
+      x.error ? h('div', { class: 'aska', text: x.error }) : null,
+      (x.added || []).length ? h('ul', { class: 'askadded' + (x.undone ? ' undone' : '') }, x.added.map(a => h('li', {}, [icon('check'), h('span', { text: a })]))) : null,
+      (x.notes || []).map(n => h('div', { class: 'asknote', text: n })),
+      x.undone ? h('div', { class: 'asknote', text: 'Undone: those were taken back off.' }) : null,
+      canUndo ? h('div', { class: 'row-acts askacts' }, [h('button', { class: 'soft-btn', text: 'Undo', onclick: () => askUndo(x) })]) : null
+    ].reduce((all, c) => all.concat(c), []));
+  }
+
+  /** Sends a question. The last 3 in this conversation go along, so "and Sunday?" works. */
+  async function askClaude(question) {
+    question = String(question || '').replace(/\s+/g, ' ').trim();
+    if (!question || state.asking) return;
+    const history = state.askChat.filter(x => x.a && !x.error).slice(-3).map(x => ({ q: x.q, a: x.a }));
+    const entry = { q: question, pending: true };
+    state.askChat.push(entry);
+    state.asking = true;
+    state.askText = '';
+    if (document.activeElement) document.activeElement.blur();
+    render();
+    let j = null, offline = false;
+    try { j = await api({ action: 'ask', question: question, who: whoAmI(), history: history }, 90000); } catch (e) { offline = true; }
+    state.asking = false;
+    entry.pending = false;
+    if (j && j.ok) {
+      entry.a = j.answer;
+      entry.added = j.added || [];
+      entry.notes = j.notes || [];
+      if (j.undo) { entry.askId = j.ask_id; entry.undoUntil = Date.now() + (j.undo_minutes || 10) * 60000; }
+      if (j.data) setData(j.data);
+      else load();   // the Ask tab's list of questions has this one now
+    } else {
+      if (notAllowed(j)) state.problem = NOT_ALLOWED_TEXT;
+      entry.error = offline ? 'No connection. Try again when you have signal.' : ((j && j.error) || 'That didn\'t work. Try again.');
+      state.askText = question;   // back in the box, to try again
+    }
+    render();
+  }
+
+  async function askUndo(x) {
+    let j = null;
+    try { j = await api({ action: 'ask_undo', ask_id: x.askId }); } catch (e) { j = null; }
+    if (j && j.ok) {
+      x.undone = true;
+      if (j.data) setData(j.data);
+      toast('Undone.');
+    } else {
+      toast((j && j.error) || 'No connection, so it wasn\'t undone. Try again.', { bad: true });
+    }
+    render();
+  }
+
+  /** What was asked in the last 30 days, on the board and in the app, newest first. */
+  function askLogCard() {
+    const rows = state.data.asks || [];
+    const imp = state.data.importer;
+    const open = state.askLogAll ? rows : rows.slice(0, 6);
+    return h('section', { class: 'card' }, [
+      h('h2', {}, [h('span', { text: 'Asked lately' }), h('span', { class: 'sub', text: 'board and app, kept 30 days' })]),
+      rows.length ? null : h('div', { class: 'empty small', text: 'Nothing asked yet. Questions from the board show up here too.' })
+    ].concat(open.map(r => h('div', { class: 'asklog' }, [
+      h('div', { class: 'meta' }, [
+        h('span', { class: 'tag' + (r.where === 'board' ? ' warm' : ' cool'), text: r.where === 'board' ? 'Board' : 'App' }),
+        h('span', { text: [r.who, whenLabel(r.asked_at)].filter(Boolean).join(' · ') }),
+        r.status === 'undone' ? h('span', { class: 'tag', text: 'Undone' }) : null
+      ]),
+      h('div', { class: 'askq small', text: r.question }),
+      h('div', { class: 'aska small', text: r.answer }),
+      r.added ? h('div', { class: 'asknote', text: r.added }) : null
+    ])), [
+      rows.length > 6 ? h('button', { class: 'dashed', text: state.askLogAll ? 'Show fewer' : 'Show all ' + rows.length, onclick: () => { state.askLogAll = !state.askLogAll; render(); } }) : null,
+      imp ? h('p', { class: 'lead', text: 'Claude this month (email import and Ask together): $' + Number(imp.cost || 0).toFixed(2) + ' of $' + imp.limit + '.' }) : null
+    ]));
+  }
+
 
   // ----- Inbox tab -----
   //
